@@ -413,6 +413,9 @@ const config = {
   // Заявки БГЦСМ о повторной сертификации: включаются отдельно, чтобы новый
   // обработчик не создавал сделки до явной настройки боевого окружения.
   periodicCertificationMailEnabled: String(process.env.PERIODIC_CERTIFICATION_MAIL_ENABLED || 'false').toLowerCase() === 'true',
+  // Разовый догруз заявок БГЦСМ с даты YYYY-MM-DD. Пустое значение выключает
+  // импорт; обычный polling при этом продолжает читать только непрочитанные.
+  periodicCertificationHistoricalSince: String(process.env.PERIODIC_CERTIFICATION_HISTORICAL_SINCE || '').trim(),
 
   // v67: Wazzup принимает файл только по публичному contentUri. Поэтому реальный бинарный файл
   // сначала скачиваем с Bitrix и на короткое время отдаём через наш Render без редиректов.
@@ -3452,6 +3455,91 @@ async function processPeriodicCertificationMail({ sender, subject, text, parsed,
   } finally {
     if (lockKey) periodicCertificationInFlight.delete(lockKey);
   }
+}
+
+function parsePeriodicCertificationImportDate(value) {
+  const dateText = String(value || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateText)) return null;
+  const date = new Date(`${dateText}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== dateText ? null : date;
+}
+
+async function importPeriodicCertificationEmailsSince(since) {
+  const emailUser = process.env.MAIL_IMAP_USER || '';
+  const emailPass = process.env.MAIL_IMAP_PASSWORD || '';
+  const imapHost = process.env.MAIL_IMAP_HOST || 'imap.mail.ru';
+  const imapPort = Number(process.env.MAIL_IMAP_PORT || 993);
+  const sinceDate = parsePeriodicCertificationImportDate(since);
+  if (!config.periodicCertificationMailEnabled || !sinceDate) {
+    throw new Error('Для разового импорта нужны PERIODIC_CERTIFICATION_MAIL_ENABLED=true и дата YYYY-MM-DD.');
+  }
+  if (!emailUser || !emailPass || !config.bitrixWebhookUrl) {
+    throw new Error('Для разового импорта нужны MAIL_IMAP_USER, MAIL_IMAP_PASSWORD и BITRIX_WEBHOOK_URL.');
+  }
+
+  const result = { found: 0, created: 0, duplicates: 0, unresolved: 0, errors: 0 };
+  const client = new ImapFlow({
+    host: imapHost,
+    port: imapPort,
+    secure: true,
+    auth: { user: emailUser, pass: emailPass },
+    logger: false,
+  });
+  await client.connect();
+  const lock = await client.getMailboxLock('INBOX');
+  try {
+    // Узкий серверный фильтр не трогает остальные письма; проверка шаблона ниже
+    // остаётся обязательной. IMAP search/fetch не добавляет \Seen, а этот разовый
+    // импорт намеренно не ставит ни \Answered, ни \Seen даже для совпадений.
+    const uids = await client.search({
+      since: sinceDate,
+      from: 'bscsm@mail.ru',
+      subject: 'О проведении повторной сертификации',
+    });
+    result.found = (uids || []).length;
+    console.log(`[periodic-certification] Разовый импорт с ${since}: найдено кандидатов=${result.found}.`);
+
+    for (const uid of uids || []) {
+      try {
+        const msgData = await client.fetchOne(uid, { source: true });
+        if (!msgData || !msgData.source) continue;
+        const parsed = await simpleParser(msgData.source);
+        const sender = parsed.from && parsed.from.value && parsed.from.value[0]
+          ? parsed.from.value[0].address
+          : '';
+        const externalId = parsed.messageId
+          ? `email:${String(parsed.messageId).trim().toLowerCase()}`
+          : '';
+        const periodic = await processPeriodicCertificationMail({
+          sender,
+          subject: parsed.subject || '',
+          text: parsed.text || parsed.html || '',
+          parsed,
+          attachments: (parsed.attachments || []).filter((attachment) => attachment.size > 0),
+          externalId,
+          mailboxAddress: emailUser,
+        });
+        if (!periodic.matched) continue;
+        if (!periodic.processed) {
+          result.unresolved += 1;
+          console.warn(`[periodic-certification] Разовый импорт: UID ${uid} пропущен (${periodic.reason || 'unknown'}); флаги письма не менялись.`);
+        } else if (periodic.action === 'created') {
+          result.created += 1;
+          console.log(`[periodic-certification] Разовый импорт: создана сделка ${periodic.dealId}.`);
+        } else {
+          result.duplicates += 1;
+        }
+      } catch (error) {
+        result.errors += 1;
+        console.error(`[periodic-certification] Разовый импорт: UID ${uid}: ${error.message || error}`);
+      }
+    }
+  } finally {
+    lock.release();
+    await client.logout();
+  }
+  console.log(`[periodic-certification] Разовый импорт завершён: создано=${result.created}; дубликатов=${result.duplicates}; не определено=${result.unresolved}; ошибок=${result.errors}; флаги писем не менялись.`);
+  return result;
 }
 
 
@@ -18184,6 +18272,19 @@ app.listen(PORT, () => {
     }, 3 * 60 * 1000); // старт через 3 минуты, чтобы не конфликтовать с первым циклом автопилота
   } else {
     console.log('[email] Обработка почты выключена. Для включения задай MAIL_IMAP_USER и MAIL_IMAP_PASSWORD в Render.');
+  }
+
+  if (config.periodicCertificationHistoricalSince) {
+    const importDate = parsePeriodicCertificationImportDate(config.periodicCertificationHistoricalSince);
+    if (!importDate) {
+      console.error('[periodic-certification] Разовый импорт выключен: PERIODIC_CERTIFICATION_HISTORICAL_SINCE должен быть датой YYYY-MM-DD.');
+    } else {
+      console.log(`[periodic-certification] Разовый импорт заявок БГЦСМ включён с ${config.periodicCertificationHistoricalSince}; IMAP-флаги писем не меняются.`);
+      setTimeout(() => {
+        importPeriodicCertificationEmailsSince(config.periodicCertificationHistoricalSince)
+          .catch((error) => console.error(`[periodic-certification] Разовый импорт завершился ошибкой: ${error.message || error}`));
+      }, 15 * 1000);
+    }
   }
 });
 
