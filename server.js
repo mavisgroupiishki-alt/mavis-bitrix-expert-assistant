@@ -31,6 +31,7 @@ const { actEmailSubject, canUseEmailFallbackAfterWazzupError, createInFlightLock
 const { createSignedActPdf } = require('./acts-signed-pdf');
 const { bitrixEmailSenderSettings, bitrixOutgoingEmailActivityFields } = require('./bitrix-email');
 const { markMailProcessedAndUnread, unreadUnprocessedMailSearch } = require('./mail-processing');
+const { createPeriodicCertificationImporter } = require('./periodic-certification-mail');
 const { authorizationMatchesToken, requestMatchesToken, tokenMatches } = require('./request-auth');
 const { categoryForQuestion, exactLiveAnswer, isSourceQuestion, matchingSourceOptions, personName, selectLiveDeals, stageId, stageName } = require('./dashboard-live-bitrix');
 const { inspectAudioPayload, shouldTryAlternateAudioUrl } = require('./autopilot-audio-validation');
@@ -409,6 +410,9 @@ const config = {
   clientDocsAllDeals: true,
   clientDocsTestDealId: process.env.CLIENT_DOCS_TEST_DEAL_ID || process.env.EXECUTOR_TEST_DEAL_ID || process.env.LIVE_CHAT_TEST_DEAL_ID || '',
   clientDocsLeaderId: process.env.CLIENT_DOCS_LEADER_ID || process.env.TANYA_USER_ID || '2182',
+  // Заявки БГЦСМ о повторной сертификации: включаются отдельно, чтобы новый
+  // обработчик не создавал сделки до явной настройки боевого окружения.
+  periodicCertificationMailEnabled: String(process.env.PERIODIC_CERTIFICATION_MAIL_ENABLED || 'false').toLowerCase() === 'true',
 
   // v67: Wazzup принимает файл только по публичному contentUri. Поэтому реальный бинарный файл
   // сначала скачиваем с Bitrix и на короткое время отдаём через наш Render без редиректов.
@@ -3420,6 +3424,36 @@ async function checkDocumentCompleteness(deal, receivedDocs, companyName) {
   }
 }
 
+const periodicCertificationInFlight = new Set();
+
+async function processPeriodicCertificationMail({ sender, subject, text, parsed, attachments, externalId, mailboxAddress }) {
+  if (!config.periodicCertificationMailEnabled) return { matched: false, processed: false };
+  const lockKey = String(externalId || '').trim();
+  if (lockKey && periodicCertificationInFlight.has(lockKey)) {
+    return { matched: true, processed: false, reason: 'already-processing' };
+  }
+  const importer = createPeriodicCertificationImporter({
+    config: {
+      categoryId: 0,
+      stageId: 'NEW',
+      sender: 'bscsm@mail.ru',
+    },
+    bitrixRestCall,
+    bitrixRestList,
+    analyzeAttachmentCompany: async (attachment) => analyzeDocumentWithVisionForCompany(
+      attachment.content,
+      attachment.filename || 'file',
+      attachment.contentType,
+    ),
+  });
+  if (lockKey) periodicCertificationInFlight.add(lockKey);
+  try {
+    return await importer.process({ sender, subject, text, parsed, attachments, externalId, mailboxAddress });
+  } finally {
+    if (lockKey) periodicCertificationInFlight.delete(lockKey);
+  }
+}
+
 
 async function processIncomingEmails() {
   const emailUser = process.env.MAIL_IMAP_USER || '';
@@ -3495,6 +3529,29 @@ async function processIncomingEmails() {
             : '';
 
           console.log(`[email] Письмо от ${senderEmail}, тема: "${subject}", вложений: ${attachments.length}`);
+
+          // Изолированный поток заявок БГЦСМ: только шаблонное письмо о
+          // повторной сертификации создаёт сделку в продажах. Если компанию
+          // нельзя найти однозначно, письмо оставляем непрочитанным и не
+          // передаём в универсальную обработку документов.
+          const periodic = await processPeriodicCertificationMail({
+            sender: senderEmail,
+            subject,
+            text: parsed.text || parsed.html || '',
+            parsed,
+            attachments,
+            externalId,
+            mailboxAddress: emailUser,
+          });
+          if (periodic.matched) {
+            if (periodic.processed) {
+              await markMailProcessedAndUnread(client, uid, { durableProcessedMarker: true, neverMarkSeen: true });
+              console.log(`[periodic-certification] ${periodic.action}: сделка ${periodic.dealId || '-'}; письмо оставлено непрочитанным.`);
+            } else {
+              console.warn(`[periodic-certification] Компания не определена однозначно (${periodic.reason || 'unknown'}); письмо оставлено непрочитанным.`);
+            }
+            continue;
+          }
 
           // v71: сначала отдельно проверяем — не вернулся ли подписанный акт по активному контролю.
           // Общую почтовую обработку ниже НЕ прерываем: она по-прежнему сохранит письмо в папку компании.

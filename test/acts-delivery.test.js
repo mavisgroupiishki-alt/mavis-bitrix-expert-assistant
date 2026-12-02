@@ -168,3 +168,24 @@ test('keeps an email unread when CRM already has a durable processing marker', a
     ['remove', 127, ['\\Seen']],
   ]);
 });
+
+test('never marks strict unread mail as seen when the IMAP marker cannot be persisted', async () => {
+  const calls = [];
+  const client = {
+    async messageFlagsAdd(uid, flags) {
+      calls.push(['add', uid, flags]);
+      if (flags.includes(MAIL_PROCESSED_FLAG)) throw new Error('flag unsupported');
+    },
+    async messageFlagsRemove(uid, flags) {
+      calls.push(['remove', uid, flags]);
+      throw new Error('remove failed');
+    },
+  };
+
+  const result = await markMailProcessedAndUnread(client, 128, { durableProcessedMarker: true, neverMarkSeen: true });
+  assert.equal(result.keptUnread, true);
+  assert.deepEqual(calls, [
+    ['add', 128, [MAIL_PROCESSED_FLAG]],
+    ['remove', 128, ['\\Seen']],
+  ]);
+});

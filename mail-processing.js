@@ -8,7 +8,7 @@ function unreadUnprocessedMailSearch() {
   return { seen: false, answered: false };
 }
 
-async function markMailProcessedAndUnread(client, uid, { durableProcessedMarker = false } = {}) {
+async function markMailProcessedAndUnread(client, uid, { durableProcessedMarker = false, neverMarkSeen = false } = {}) {
   try {
     const markerAdded = await client.messageFlagsAdd(uid, [MAIL_PROCESSED_FLAG]);
     if (markerAdded === false) throw new Error(`IMAP сервер не сохранил флаг ${MAIL_PROCESSED_FLAG}`);
@@ -18,7 +18,7 @@ async function markMailProcessedAndUnread(client, uid, { durableProcessedMarker 
   } catch (error) {
     // Если даже стандартный IMAP-флаг недоступен, оставляем письмо непрочитанным
     // только при уже сохранённом CRM-маркере: он не допустит повторный импорт.
-    if (durableProcessedMarker) {
+    if (durableProcessedMarker || neverMarkSeen) {
       try {
         const unreadRestored = await client.messageFlagsRemove(uid, ['\\Seen']);
         if (unreadRestored === false) throw new Error('IMAP сервер не снял флаг \\Seen');
@@ -26,6 +26,10 @@ async function markMailProcessedAndUnread(client, uid, { durableProcessedMarker 
         return { keptUnread: true, durableProcessedMarker: true };
       } catch (restoreError) {
         console.warn(`[email] Не удалось снять флаг \\Seen после отказа IMAP-метки: ${restoreError.message || restoreError}`);
+        if (neverMarkSeen) {
+          console.warn('[email] Письмо не помечено прочитанным по строгому правилу обработки.');
+          return { keptUnread: true, durableProcessedMarker: !!durableProcessedMarker };
+        }
       }
     }
 
