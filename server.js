@@ -1919,7 +1919,7 @@ function salesContextCompactSnapshot(snapshot) {
   };
 }
 
-async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
+async function createSalesContextSnapshot({ productionDealId, salesDealId, refresh = false }) {
   const productionDeal = await bitrixRestCall('crm.deal.get', { id: productionDealId });
   const productionCategoryId = String(config.productionCategoryId || config.autopilotCategoryId || 28);
   if (String(productionDeal.CATEGORY_ID || '') !== productionCategoryId) {
@@ -1943,7 +1943,7 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
     order: { ID: 'DESC' },
   }, Number.MAX_SAFE_INTEGER);
   const existing = findSalesContextSnapshot(existingComments, resolvedSalesDealId);
-  if (existing) return { ok: true, duplicate: true, snapshot: existing };
+  if (existing && !refresh) return { ok: true, duplicate: true, snapshot: existing };
 
   const [salesCommentsRaw, activities] = await Promise.all([
     bitrixRestList('crm.timeline.comment.list', {
@@ -1982,7 +1982,7 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
     order: { ID: 'DESC' },
   }, Number.MAX_SAFE_INTEGER);
   const latest = findSalesContextSnapshot(latestComments, resolvedSalesDealId);
-  if (latest) return { ok: true, duplicate: true, snapshot: latest };
+  if (latest && !refresh) return { ok: true, duplicate: true, snapshot: latest };
   await bitrixRestCall('crm.timeline.comment.add', {
     fields: { ENTITY_ID: productionDealId, ENTITY_TYPE: 'deal', COMMENT: salesContextTimelineComment(snapshot) },
   });
@@ -1995,12 +1995,13 @@ app.post('/api/sales-context/robot', async (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const productionDealId = salesContextId(body.productionDealId || body.production_deal_id || body.deal_id);
   const salesDealId = salesContextId(body.salesDealId || body.sales_deal_id);
+  const refresh = body.refresh === true || body.refresh === 'true';
   if (!productionDealId) return res.status(400).json({ ok: false, error: 'productionDealId is required.' });
   if (productionDealId === salesDealId) return res.status(400).json({ ok: false, error: 'Исходная и производственная сделки не могут совпадать.' });
   const release = salesContextLock.acquire(`${productionDealId}:${salesDealId || 'linked-sales-deal'}`);
   if (!release) return res.status(409).json({ ok: false, inProgress: true, error: 'Контекст этой пары сделок уже формируется.' });
   try {
-    const result = await createSalesContextSnapshot({ productionDealId, salesDealId });
+    const result = await createSalesContextSnapshot({ productionDealId, salesDealId, refresh });
     return res.status(200).json({
       ok: true,
       duplicate: result.duplicate,
@@ -2008,6 +2009,7 @@ app.post('/api/sales-context/robot', async (req, res) => {
       salesDealId: result.snapshot.salesDealId,
       sourceCounts: result.snapshot.sourceCounts,
       status: result.snapshot.analysis && result.snapshot.analysis.status,
+      summary: result.snapshot.analysis && result.snapshot.analysis.summary || [],
     });
   } catch (error) {
     console.error('[sales-context-robot]', error.message || error);
