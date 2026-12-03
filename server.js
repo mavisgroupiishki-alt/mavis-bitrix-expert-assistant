@@ -1745,7 +1745,7 @@ function salesContextBusinessFields(deal, userFields) {
 function salesContextLinkedSalesDealId(deal, userFields) {
   const linkField = (userFields || []).find((field) => {
     const label = String(field.EDIT_FORM_LABEL || field.LIST_COLUMN_LABEL || field.FIELD_NAME || '').toLowerCase().replace(/ё/g, 'е');
-    return label.includes('ссылка на сделку отдела продаж');
+    return /сделк.{0,40}продаж|продаж.{0,40}сделк/.test(label);
   });
   if (!linkField) return '';
   const value = salesContextFieldValue(deal && deal[linkField.FIELD_NAME || linkField.fieldName]);
