@@ -1747,10 +1747,24 @@ function salesContextLinkedSalesDealId(deal, userFields) {
     const label = String(field.EDIT_FORM_LABEL || field.LIST_COLUMN_LABEL || field.FIELD_NAME || '').toLowerCase().replace(/ё/g, 'е');
     return /сделк.{0,40}продаж|продаж.{0,40}сделк/.test(label);
   });
-  if (!linkField) return '';
-  const value = salesContextFieldValue(deal && deal[linkField.FIELD_NAME || linkField.fieldName]);
-  const match = value.match(/\/crm\/deal\/details\/(\d+)/i);
-  return match ? match[1] : salesContextId(value);
+  if (linkField) {
+    const value = salesContextFieldValue(deal && deal[linkField.FIELD_NAME || linkField.fieldName]);
+    const match = value.match(/\/crm\/deal\/details\/(\d+)/i);
+    if (match) return match[1];
+    const id = salesContextId(value);
+    if (id) return id;
+  }
+
+  // В части карточек Bitrix не возвращает подпись пользовательского поля через
+  // crm.deal.userfield.list. Сама ссылка в значении остаётся первичным сигналом.
+  // Используем её лишь при единственном кандидате, чтобы не подменить связь.
+  const linkedDealIds = new Set();
+  for (const [fieldName, rawValue] of Object.entries(deal || {})) {
+    if (!/^UF_/i.test(fieldName)) continue;
+    const value = salesContextFieldValue(rawValue);
+    for (const match of value.matchAll(/\/crm\/deal\/details\/(\d+)/ig)) linkedDealIds.add(match[1]);
+  }
+  return linkedDealIds.size === 1 ? [...linkedDealIds][0] : '';
 }
 
 function salesContextSourceRecords(salesFields, comments, calls) {
