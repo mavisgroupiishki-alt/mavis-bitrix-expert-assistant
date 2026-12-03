@@ -45,6 +45,14 @@ const { attestationConfirmationCampaignEmail } = require('./attestation-confirma
 const { VISION_MAX_DOCUMENT_BYTES, visionInputPolicy } = require('./vision-input-policy');
 const { transitionFields, validateProductionTransition } = require('./production-stage-transition');
 const {
+  SALES_CONTEXT_TAG,
+  callSource,
+  findSalesContextSnapshot,
+  isCallActivity,
+  normalizeText: salesContextNormalizeText,
+  serializeSalesContextMarker,
+} = require('./sales-deal-context');
+const {
   SPK_FIRST_CONTACT_REMINDER_MARKER,
   SPK_FIRST_CONTACT_ESCALATION_MARKER,
   bitrixField,
@@ -245,6 +253,10 @@ const config = {
   // Отдельный ключ для роботов распределения. Не используем ключи актов или прорабов,
   // чтобы робот СПК имел доступ только к своему маршруту.
   distributionRobotToken: process.env.DISTRIBUTION_ROBOT_TOKEN || '',
+  // Робот, который вызывается сразу после создания сделки Производства и
+  // переносит проверяемый контекст исходной сделки продаж.
+  salesContextRobotToken: process.env.SALES_CONTEXT_ROBOT_TOKEN || '',
+  salesContextAiInputMaxChars: Math.max(10000, Number(process.env.SALES_CONTEXT_AI_INPUT_MAX_CHARS || 100000)),
   // v85: CJM блоки 5–6 запускаются отдельно от старого STAGE_MONITORING_ENABLED.
   collectionControlEnabled: String(process.env.COLLECTION_CONTROL_ENABLED || 'true').toLowerCase() !== 'false',
   selectionControlEnabled: String(process.env.SELECTION_CONTROL_ENABLED || 'true').toLowerCase() !== 'false',
@@ -1628,6 +1640,348 @@ ${jsonSchema}`;
     res.json({ ok: true, provider: config.aiProvider, model: config.aiModel, scenario: scenarioCfg.scenario, scenario_label: scenarioCfg.label, result: normalizeAiResult(parsed, rawText) });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message || String(error) });
+  }
+});
+
+function salesContextRobotAuthorized(req) {
+  return Boolean(config.salesContextRobotToken) && requestMatchesToken(req, config.salesContextRobotToken);
+}
+
+const salesContextLock = createInFlightLock();
+
+function salesContextId(value) {
+  const id = String(value || '').trim();
+  return /^\d+$/.test(id) ? id : '';
+}
+
+function salesContextCommentSource(comment = {}) {
+  const text = salesContextNormalizeText(comment.COMMENT || comment.TEXT || comment.comment || '');
+  return {
+    id: String(comment.ID || comment.id || ''),
+    date: String(comment.CREATED || comment.DATE_CREATE || comment.created || ''),
+    text,
+  };
+}
+
+function salesContextFallbackAnalysis({ comments, calls, aiError = '' }) {
+  const transcribed = calls.filter((call) => call.status === 'transcribed');
+  const missing = calls.filter((call) => call.status !== 'transcribed');
+  return {
+    status: aiError ? 'needs_manual_review' : 'source_only',
+    summary: aiError
+      ? ['Структурирование ИИ не выполнено. Эксперту нужно проверить источники вручную.']
+      : ['ИИ-анализ не включён; доступны исходные комментарии и встроенные расшифровки Bitrix.'],
+    sections: [
+      { key: 'comments', title: 'Комментарии продаж', items: comments.length ? [`Найдено комментариев: ${comments.length}.`] : ['Комментариев в сделке продаж не найдено.'] },
+      { key: 'calls', title: 'Звонки продаж', items: [`Найдено звонков: ${calls.length}.`, `Со встроенной расшифровкой: ${transcribed.length}.`, `Требуют ручного прослушивания: ${missing.length}.`] },
+    ],
+    risks: missing.length ? ['Не все звонки имеют встроенную расшифровку; эти записи нужно прослушать в Bitrix вручную.'] : [],
+    openQuestions: [],
+    nextSteps: ['Открыть источники в отдельной вкладке и проверить факты перед первым контактом с клиентом.'],
+    error: aiError,
+  };
+}
+
+function salesContextTextList(value, limit = 20, maxChars = 700) {
+  return Array.isArray(value)
+    ? value.map((item) => clipText(String(item || '').trim(), maxChars)).filter(Boolean).slice(0, limit)
+    : [];
+}
+
+function salesContextHasKnownSource(value, sourceIds) {
+  const field = String(value || '').match(/поле\s+([A-Z_][A-Z0-9_]*)/i);
+  if (field && sourceIds.has(field[1])) return true;
+  const ids = String(value || '').match(/#(\d+)/g) || [];
+  return ids.some((id) => sourceIds.has(id.slice(1)));
+}
+
+function normalizeSalesContextAnalysis(parsed, fallback, sourceIds = new Set()) {
+  const obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  if (!obj) return fallback;
+  const sections = Array.isArray(obj.sections)
+    ? obj.sections.map((section) => ({
+      key: String(section && section.key || '').trim(),
+      title: String(section && section.title || '').trim(),
+      items: salesContextTextList(section && section.items, 20),
+    })).filter((section) => section.title && section.items.length).slice(0, 10)
+    : [];
+  if (!sections.length) return fallback;
+  const evidenceItems = [...sections.flatMap((section) => section.items), ...salesContextTextList(obj.risks, 16), ...salesContextTextList(obj.openQuestions, 16)];
+  if (sourceIds.size && evidenceItems.some((item) => !salesContextHasKnownSource(item, sourceIds))) {
+    return {
+      ...fallback,
+      status: 'needs_manual_review',
+      error: 'ИИ вернул пункты без проверяемой ссылки на комментарий или звонок.',
+    };
+  }
+  return {
+    status: 'ready',
+    summary: salesContextTextList(obj.summary, 12),
+    sections,
+    risks: salesContextTextList(obj.risks, 16),
+    openQuestions: salesContextTextList(obj.openQuestions, 16),
+    nextSteps: salesContextTextList(obj.nextSteps, 12),
+    error: '',
+  };
+}
+
+function salesContextFieldValue(value) {
+  if (value === null || value === undefined || value === '') return '';
+  if (Array.isArray(value)) return value.map(salesContextFieldValue).filter(Boolean).join(', ');
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+function salesContextBusinessFields(deal, userFields) {
+  const labels = new Map((userFields || []).map((field) => [
+    String(field.FIELD_NAME || field.fieldName || ''),
+    String(field.EDIT_FORM_LABEL || field.LIST_COLUMN_LABEL || field.FIELD_NAME || field.fieldName || ''),
+  ]));
+  return Object.entries(deal || {}).filter(([key, value]) => {
+    return (/^UF_/i.test(key) || ['OPPORTUNITY', 'CURRENCY_ID', 'BEGINDATE', 'CLOSEDATE', 'COMMENTS'].includes(key)) && salesContextFieldValue(value);
+  }).map(([key, value]) => ({ key, label: labels.get(key) || key, value: salesContextFieldValue(value) }));
+}
+
+function salesContextSourceRecords(salesFields, comments, calls) {
+  const records = (salesFields || []).map((field) => ({ kind: 'field', id: field.key, label: field.label, text: field.value }));
+  records.push(...comments.map((comment) => ({ kind: 'comment', id: comment.id, date: comment.date, text: comment.text })));
+  calls.forEach((call) => {
+    records.push({ kind: 'call', id: call.id, date: call.date, subject: call.subject, status: call.status, text: call.transcript });
+    if (call.activityText) records.push({ kind: 'call_activity_note', id: call.id, date: call.date, subject: call.subject, status: 'not_a_transcript', text: call.activityText });
+  });
+  return records;
+}
+
+function salesContextSourceBatches(records, maxChars) {
+  const chunkSize = Math.max(1000, Math.floor(maxChars * 0.6));
+  const pieces = [];
+  records.forEach((record) => {
+    const text = String(record.text || '');
+    if (!text || text.length <= chunkSize) {
+      pieces.push(record);
+      return;
+    }
+    for (let offset = 0; offset < text.length; offset += chunkSize) {
+      pieces.push({ ...record, text: text.slice(offset, offset + chunkSize), part: Math.floor(offset / chunkSize) + 1 });
+    }
+  });
+  const batches = [];
+  let batch = [];
+  let size = 0;
+  for (const piece of pieces) {
+    const pieceSize = JSON.stringify(piece).length;
+    if (batch.length && size + pieceSize > maxChars) {
+      batches.push(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push(piece);
+    size += pieceSize;
+  }
+  if (batch.length || !batches.length) batches.push(batch);
+  return batches;
+}
+
+function salesContextMergeAnalyses(analyses, fallback) {
+  if (!analyses.length || analyses.some((analysis) => analysis.status !== 'ready')) return fallback;
+  const grouped = new Map();
+  analyses.forEach((analysis) => (analysis.sections || []).forEach((section) => {
+    const key = `${section.key || ''}:${section.title}`;
+    const current = grouped.get(key) || { key: section.key, title: section.title, items: [] };
+    current.items.push(...section.items);
+    grouped.set(key, current);
+  }));
+  const unique = (values) => [...new Set(values || [])];
+  return {
+    status: 'ready',
+    summary: unique(analyses.flatMap((analysis) => analysis.summary)).slice(0, 12),
+    sections: [...grouped.values()].map((section) => ({ ...section, items: unique(section.items).slice(0, 20) })).slice(0, 10),
+    risks: unique(analyses.flatMap((analysis) => analysis.risks)).slice(0, 16),
+    openQuestions: unique(analyses.flatMap((analysis) => analysis.openQuestions)).slice(0, 16),
+    nextSteps: unique(analyses.flatMap((analysis) => analysis.nextSteps)).slice(0, 12),
+    error: '',
+  };
+}
+
+async function salesContextReconcileBatches(analyses, fallback, sourceIds) {
+  const prompt = `Ты внутренний ассистент отдела Производства MAVIS GROUP. Перед тобой структурированные выводы из всех пакетов одной переданной сделки. Сверь их между собой: если сроки, специалисты, оплата, состав услуги или договорённости расходятся, обязательно вынеси это в risks или openQuestions. Не добавляй новых фактов. Сохрани ссылки на источники каждого факта.
+
+Верни только валидный JSON той же схемы:
+{"summary":["вывод"],"sections":[{"key":"service|payment|terms|specialists|documents|agreements","title":"название","items":["факт; источники: комментарий #ID, звонок #ID или поле UF_CRM_..."]}],"risks":["риск; источники: ..."],"openQuestions":["вопрос; источники: ..."],"nextSteps":["действие"]}
+
+Пакетные выводы:
+${JSON.stringify(analyses, null, 2)}`;
+  try {
+    const raw = await callAiChatCompletion({
+      model: config.aiModel,
+      temperature: 0,
+      messages: [
+        { role: 'system', content: 'Ты возвращаешь только JSON без markdown. Не теряй противоречия между пакетами.' },
+        { role: 'user', content: prompt },
+      ],
+    });
+    const reconciled = normalizeSalesContextAnalysis(safeJsonParse(raw), fallback, sourceIds);
+    if (reconciled.status === 'ready') return reconciled;
+  } catch (_) {
+    // Ниже вернётся явный статус ручной проверки, чтобы не скрыть несверенные пакеты.
+  }
+  return {
+    ...salesContextMergeAnalyses(analyses, fallback),
+    status: 'needs_manual_review',
+    error: 'Не удалось автоматически сверить противоречия между всеми пакетами источников.',
+  };
+}
+
+async function salesContextAiAnalysis({ salesDeal, productionDeal, salesFields, comments, calls }) {
+  const fallback = salesContextFallbackAnalysis({ comments, calls });
+  if (!config.aiEnabled) return fallback;
+  const sourceIds = new Set([...comments.map((comment) => comment.id), ...calls.map((call) => call.id), ...salesFields.map((field) => field.key)].filter(Boolean));
+  const shared = {
+    salesDeal: { id: String(salesDeal.ID || ''), title: String(salesDeal.TITLE || ''), stage: String(salesDeal.STAGE_ID || ''), amount: String(salesDeal.OPPORTUNITY || ''), created: String(salesDeal.DATE_CREATE || '') },
+    productionDeal: { id: String(productionDeal.ID || ''), title: String(productionDeal.TITLE || '') },
+  };
+  const batches = salesContextSourceBatches(salesContextSourceRecords(salesFields, comments, calls), config.salesContextAiInputMaxChars);
+  const analyses = [];
+  for (const sources of batches) {
+    const prompt = `Ты внутренний ассистент отдела Производства MAVIS GROUP. Структурируй контекст сделки, переданной из отдела продаж. Используй только подтверждённые сведения из полей, исходных комментариев и встроенных расшифровок Bitrix. Не добавляй факты, даты, специалистов, цены или обещания, которых нет в источниках. Если источники расходятся, фиксируй это как риск или открытый вопрос. Записи со status=missing_transcript не считай расшифрованными. Источники с kind=call_activity_note являются заметкой активности, а не встроенной расшифровкой.
+
+Верни только валидный JSON:
+{"summary":["краткие подтверждённые выводы"],"sections":[{"key":"service|payment|terms|specialists|documents|agreements","title":"название раздела","items":["факт; источники: комментарий #ID, звонок #ID или поле UF_CRM_..."]}],"risks":["риск; источники: ..."],"openQuestions":["что нужно уточнить; источники: ..."],"nextSteps":["конкретное действие эксперта"]}
+
+Исходные данные:
+${JSON.stringify({ ...shared, sources }, null, 2)}`;
+    try {
+      const raw = await callAiChatCompletion({
+        model: config.aiModel,
+        temperature: 0,
+        messages: [
+          { role: 'system', content: 'Ты возвращаешь только JSON без markdown. Твоя задача — точное внутреннее резюме с источниками, не общение с клиентом.' },
+          { role: 'user', content: prompt },
+        ],
+      });
+      analyses.push(normalizeSalesContextAnalysis(safeJsonParse(raw), fallback, sourceIds));
+    } catch (error) {
+      return salesContextFallbackAnalysis({ comments, calls, aiError: error.message || String(error) });
+    }
+  }
+  if (batches.length > 1) return salesContextReconcileBatches(analyses, fallback, sourceIds);
+  return salesContextMergeAnalyses(analyses, fallback);
+}
+
+function salesContextTimelineComment(snapshot) {
+  const analysis = snapshot.analysis || {};
+  const summary = Array.isArray(analysis.summary) && analysis.summary.length
+    ? analysis.summary.map((item) => `— ${item}`).join('\n')
+    : '— см. отдельную вкладку «Контекст сделки»';
+  return `Контекст сделки из продаж сформирован\n\nСделка продаж: ${snapshot.salesDealTitle || snapshot.salesDealId} (ID ${snapshot.salesDealId})\nИсточники: комментариев ${snapshot.sourceCounts.comments}; звонков ${snapshot.sourceCounts.calls}; со встроенной расшифровкой ${snapshot.sourceCounts.transcribedCalls}; без расшифровки ${snapshot.sourceCounts.callsWithoutTranscript}.\nСтатус: ${analysis.status || 'source_only'}\n\nКратко:\n${summary}\n\nОткройте вкладку «Контекст сделки», чтобы увидеть структуру и первоисточники.\n\n${serializeSalesContextMarker(snapshot)}`;
+}
+
+function salesContextCompactSnapshot(snapshot) {
+  const maxSnapshotChars = 24000;
+  if (JSON.stringify(snapshot).length <= maxSnapshotChars) return snapshot;
+  return {
+    ...snapshot,
+    compacted: true,
+    analysis: {
+      status: 'needs_manual_review',
+      summary: ['Структурированный результат слишком велик для безопасного хранения в ленте Bitrix. Проверьте первоисточники во вкладке.'],
+      sections: [],
+      risks: ['Полный структурированный вывод не сохранён, чтобы не потерять снимок из-за лимита комментария Bitrix.'],
+      openQuestions: [],
+      nextSteps: ['Открыть все комментарии и расшифровки в этой вкладке и сформировать итог вручную.'],
+      error: 'snapshot-too-large',
+    },
+  };
+}
+
+async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
+  const [productionDeal, salesDeal] = await Promise.all([
+    bitrixRestCall('crm.deal.get', { id: productionDealId }),
+    bitrixRestCall('crm.deal.get', { id: salesDealId }),
+  ]);
+  const productionCategoryId = String(config.productionCategoryId || config.autopilotCategoryId || 28);
+  if (String(productionDeal.CATEGORY_ID || '') !== productionCategoryId) {
+    throw new Error(`Сделка ${productionDealId} не относится к воронке Производства ${productionCategoryId}.`);
+  }
+
+  const existingComments = await bitrixRestList('crm.timeline.comment.list', {
+    filter: { ENTITY_ID: productionDealId, ENTITY_TYPE: 'deal' },
+    select: ['ID', 'COMMENT', 'CREATED'],
+    order: { ID: 'DESC' },
+  }, Number.MAX_SAFE_INTEGER);
+  const existing = findSalesContextSnapshot(existingComments, salesDealId);
+  if (existing) return { ok: true, duplicate: true, snapshot: existing };
+
+  const [salesCommentsRaw, activities, userFields] = await Promise.all([
+    bitrixRestList('crm.timeline.comment.list', {
+      filter: { ENTITY_ID: salesDealId, ENTITY_TYPE: 'deal' },
+      select: ['ID', 'COMMENT', 'CREATED'],
+      order: { ID: 'ASC' },
+    }, Number.MAX_SAFE_INTEGER),
+    bitrixRestList('crm.activity.list', {
+      filter: { OWNER_ID: salesDealId, OWNER_TYPE_ID: 2 },
+      select: ['*', 'FILES'],
+      order: { ID: 'ASC' },
+    }, Number.MAX_SAFE_INTEGER),
+    bitrixRestList('crm.deal.userfield.list', {}, 1000).catch(() => []),
+  ]);
+  const comments = salesCommentsRaw.map(salesContextCommentSource).filter((comment) => comment.text);
+  const calls = activities.filter(isCallActivity).map(callSource);
+  const salesFields = salesContextBusinessFields(salesDeal, userFields);
+  const analysis = await salesContextAiAnalysis({ salesDeal, productionDeal, salesFields, comments, calls });
+  let snapshot = {
+    version: 1,
+    createdAt: new Date().toISOString(),
+    productionDealId: String(productionDealId),
+    salesDealId: String(salesDealId),
+    salesDealTitle: String(salesDeal.TITLE || ''),
+    sourceCounts: {
+      comments: comments.length,
+      calls: calls.length,
+      transcribedCalls: calls.filter((call) => call.status === 'transcribed').length,
+      callsWithoutTranscript: calls.filter((call) => call.status !== 'transcribed').length,
+    },
+    analysis,
+  };
+  snapshot = salesContextCompactSnapshot(snapshot);
+  const latestComments = await bitrixRestList('crm.timeline.comment.list', {
+    filter: { ENTITY_ID: productionDealId, ENTITY_TYPE: 'deal' },
+    select: ['ID', 'COMMENT', 'CREATED'],
+    order: { ID: 'DESC' },
+  }, Number.MAX_SAFE_INTEGER);
+  const latest = findSalesContextSnapshot(latestComments, salesDealId);
+  if (latest) return { ok: true, duplicate: true, snapshot: latest };
+  await bitrixRestCall('crm.timeline.comment.add', {
+    fields: { ENTITY_ID: productionDealId, ENTITY_TYPE: 'deal', COMMENT: salesContextTimelineComment(snapshot) },
+  });
+  return { ok: true, duplicate: false, snapshot };
+}
+
+app.post('/api/sales-context/robot', async (req, res) => {
+  if (!config.salesContextRobotToken) return res.status(503).json({ ok: false, error: 'SALES_CONTEXT_ROBOT_TOKEN is not configured.' });
+  if (!salesContextRobotAuthorized(req)) return res.status(403).json({ ok: false, error: 'SALES_CONTEXT_ROBOT_TOKEN is required.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const productionDealId = salesContextId(body.productionDealId || body.production_deal_id || body.deal_id);
+  const salesDealId = salesContextId(body.salesDealId || body.sales_deal_id);
+  if (!productionDealId || !salesDealId) return res.status(400).json({ ok: false, error: 'productionDealId and salesDealId are required.' });
+  if (productionDealId === salesDealId) return res.status(400).json({ ok: false, error: 'Исходная и производственная сделки не могут совпадать.' });
+  const release = salesContextLock.acquire(`${productionDealId}:${salesDealId}`);
+  if (!release) return res.status(409).json({ ok: false, inProgress: true, error: 'Контекст этой пары сделок уже формируется.' });
+  try {
+    const result = await createSalesContextSnapshot({ productionDealId, salesDealId });
+    return res.status(200).json({
+      ok: true,
+      duplicate: result.duplicate,
+      productionDealId,
+      salesDealId,
+      sourceCounts: result.snapshot.sourceCounts,
+      status: result.snapshot.analysis && result.snapshot.analysis.status,
+    });
+  } catch (error) {
+    console.error('[sales-context-robot]', error.message || error);
+    return res.status(500).json({ ok: false, error: error.message || String(error) });
+  } finally {
+    release();
   }
 });
 
@@ -3138,9 +3492,14 @@ app.post('/api/ai/transcribe-url', async (req, res) => {
 // CRM tabs are opened with POST; Bitrix places the current deal ID in
 // PLACEMENT_OPTIONS. Pass that context into the browser before app.js starts.
 const APP_PAGE_TEMPLATE = fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+const DEAL_CONTEXT_TEMPLATE = fs.readFileSync(path.join(__dirname, 'public', 'deal-context.html'), 'utf8');
 app.all(['/', '/app', '/deal'], (req, res) => {
   const placementOptions = parsePlacementOptions(req.body);
   res.type('html').send(injectPlacementOptions(APP_PAGE_TEMPLATE, placementOptions));
+});
+app.all(['/deal-context', '/deal-context/'], (req, res) => {
+  const placementOptions = parsePlacementOptions(req.body);
+  res.type('html').send(injectPlacementOptions(DEAL_CONTEXT_TEMPLATE, placementOptions));
 });
 
 // The local app executes REST as the viewing user. Group-task visibility may

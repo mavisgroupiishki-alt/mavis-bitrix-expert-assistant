@@ -391,25 +391,33 @@ async function bindDealTabPlacement({ showAlert = false, force = false } = {}) {
     return false;
   }
   const handler = `${window.location.origin}/deal`;
+  const contextHandler = `${window.location.origin}/deal-context`;
   try {
-    let already = false;
+    let assistantTabRegistered = false;
+    let contextTabRegistered = false;
     try {
       const current = await bxCall('placement.get', {});
       const rows = Array.isArray(current) ? current : (current && current.result) || [];
-      already = rows.some((x) => String(x.PLACEMENT || x.placement || '').toUpperCase() === 'CRM_DEAL_DETAIL_TAB' && String(x.HANDLER || x.handler || '').includes('/deal'));
+      assistantTabRegistered = rows.some((x) => String(x.PLACEMENT || x.placement || '').toUpperCase() === 'CRM_DEAL_DETAIL_TAB' && String(x.HANDLER || x.handler || '').includes('/deal') && !String(x.HANDLER || x.handler || '').includes('/deal-context'));
+      contextTabRegistered = rows.some((x) => String(x.PLACEMENT || x.placement || '').toUpperCase() === 'CRM_DEAL_DETAIL_TAB' && String(x.HANDLER || x.handler || '').includes('/deal-context'));
     } catch (_) {}
-    if (!already || force) {
+    if (!assistantTabRegistered || force) {
       await bxCall('placement.bind', {
         PLACEMENT: 'CRM_DEAL_DETAIL_TAB',
         HANDLER: handler,
         TITLE: 'ИИ-ассистент Игорь',
         DESCRIPTION: 'ИИ-ассистент Игорь — помощник эксперта внутри карточки сделки MAVIS GROUP',
       });
-      state.placementRegisterStatus = 'Вкладка “ИИ-ассистент Игорь” зарегистрирована. Обнови карточку сделки Ctrl+R / Cmd+R.';
-      if (showAlert) alert(state.placementRegisterStatus);
-      return true;
     }
-    state.placementRegisterStatus = 'Вкладка “ИИ-ассистент Игорь” уже зарегистрирована. Обнови карточку сделки Ctrl+R / Cmd+R.';
+    if (!contextTabRegistered || force) {
+      await bxCall('placement.bind', {
+        PLACEMENT: 'CRM_DEAL_DETAIL_TAB',
+        HANDLER: contextHandler,
+        TITLE: 'Контекст сделки',
+        DESCRIPTION: 'Структурированный контекст исходной сделки продаж, комментарии и встроенные расшифровки звонков',
+      });
+    }
+    state.placementRegisterStatus = 'Вкладки “ИИ-ассистент Игорь” и “Контекст сделки” зарегистрированы. Обнови карточку сделки Ctrl+R / Cmd+R.';
     if (showAlert) alert(state.placementRegisterStatus);
     return true;
   } catch (e) {

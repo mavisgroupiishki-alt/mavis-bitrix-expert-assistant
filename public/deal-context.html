@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Контекст сделки</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="//api.bitrix24.com/api/v1/"></script>
+  <script>window.BITRIX_PLACEMENT_OPTIONS = {};</script>
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <div>
+        <h1>Контекст сделки</h1>
+        <p id="caption" class="muted">Загружаем снимок передачи из продаж…</p>
+      </div>
+      <div class="actions">
+        <button id="open-sales" class="secondary hidden" type="button">Открыть сделку продаж</button>
+        <button id="reload" class="secondary" type="button">Обновить</button>
+      </div>
+    </header>
+    <div id="error" class="error hidden" role="alert"></div>
+    <section id="context" class="analysis hidden"></section>
+    <section id="sources" class="analysis hidden"></section>
+  </main>
+  <script src="/deal-context.js"></script>
+</body>
+</html>
