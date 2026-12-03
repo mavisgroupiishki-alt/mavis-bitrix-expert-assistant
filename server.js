@@ -1742,6 +1742,17 @@ function salesContextBusinessFields(deal, userFields) {
   }).map(([key, value]) => ({ key, label: labels.get(key) || key, value: salesContextFieldValue(value) }));
 }
 
+function salesContextLinkedSalesDealId(deal, userFields) {
+  const linkField = (userFields || []).find((field) => {
+    const label = String(field.EDIT_FORM_LABEL || field.LIST_COLUMN_LABEL || field.FIELD_NAME || '').toLowerCase().replace(/ё/g, 'е');
+    return label.includes('ссылка на сделку отдела продаж');
+  });
+  if (!linkField) return '';
+  const value = salesContextFieldValue(deal && deal[linkField.FIELD_NAME || linkField.fieldName]);
+  const match = value.match(/\/crm\/deal\/details\/(\d+)/i);
+  return match ? match[1] : salesContextId(value);
+}
+
 function salesContextSourceRecords(salesFields, comments, calls) {
   const records = (salesFields || []).map((field) => ({ kind: 'field', id: field.key, label: field.label, text: field.value }));
   records.push(...comments.map((comment) => ({ kind: 'comment', id: comment.id, date: comment.date, text: comment.text })));
@@ -1895,13 +1906,21 @@ function salesContextCompactSnapshot(snapshot) {
 }
 
 async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
-  const [productionDeal, salesDeal] = await Promise.all([
-    bitrixRestCall('crm.deal.get', { id: productionDealId }),
-    bitrixRestCall('crm.deal.get', { id: salesDealId }),
-  ]);
+  const productionDeal = await bitrixRestCall('crm.deal.get', { id: productionDealId });
   const productionCategoryId = String(config.productionCategoryId || config.autopilotCategoryId || 28);
   if (String(productionDeal.CATEGORY_ID || '') !== productionCategoryId) {
     throw new Error(`Сделка ${productionDealId} не относится к воронке Производства ${productionCategoryId}.`);
+  }
+  const userFields = await bitrixRestList('crm.deal.userfield.list', {}, 1000).catch(() => []);
+  const resolvedSalesDealId = salesDealId || salesContextLinkedSalesDealId(productionDeal, userFields);
+  if (!resolvedSalesDealId) {
+    throw new Error(`В сделке Производства ${productionDealId} не заполнена действующая ссылка на сделку отдела продаж.`);
+  }
+  let salesDeal;
+  try {
+    salesDeal = await bitrixRestCall('crm.deal.get', { id: resolvedSalesDealId });
+  } catch (error) {
+    throw new Error(`Не удалось открыть исходную сделку продаж ${resolvedSalesDealId}: ${error.message || error}`);
   }
 
   const existingComments = await bitrixRestList('crm.timeline.comment.list', {
@@ -1909,21 +1928,20 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
     select: ['ID', 'COMMENT', 'CREATED'],
     order: { ID: 'DESC' },
   }, Number.MAX_SAFE_INTEGER);
-  const existing = findSalesContextSnapshot(existingComments, salesDealId);
+  const existing = findSalesContextSnapshot(existingComments, resolvedSalesDealId);
   if (existing) return { ok: true, duplicate: true, snapshot: existing };
 
-  const [salesCommentsRaw, activities, userFields] = await Promise.all([
+  const [salesCommentsRaw, activities] = await Promise.all([
     bitrixRestList('crm.timeline.comment.list', {
-      filter: { ENTITY_ID: salesDealId, ENTITY_TYPE: 'deal' },
+      filter: { ENTITY_ID: resolvedSalesDealId, ENTITY_TYPE: 'deal' },
       select: ['ID', 'COMMENT', 'CREATED'],
       order: { ID: 'ASC' },
     }, Number.MAX_SAFE_INTEGER),
     bitrixRestList('crm.activity.list', {
-      filter: { OWNER_ID: salesDealId, OWNER_TYPE_ID: 2 },
+      filter: { OWNER_ID: resolvedSalesDealId, OWNER_TYPE_ID: 2 },
       select: ['*', 'FILES'],
       order: { ID: 'ASC' },
     }, Number.MAX_SAFE_INTEGER),
-    bitrixRestList('crm.deal.userfield.list', {}, 1000).catch(() => []),
   ]);
   const comments = salesCommentsRaw.map(salesContextCommentSource).filter((comment) => comment.text);
   const calls = activities.filter(isCallActivity).map(callSource);
@@ -1933,7 +1951,7 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
     version: 1,
     createdAt: new Date().toISOString(),
     productionDealId: String(productionDealId),
-    salesDealId: String(salesDealId),
+    salesDealId: String(resolvedSalesDealId),
     salesDealTitle: String(salesDeal.TITLE || ''),
     sourceCounts: {
       comments: comments.length,
@@ -1949,7 +1967,7 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId }) {
     select: ['ID', 'COMMENT', 'CREATED'],
     order: { ID: 'DESC' },
   }, Number.MAX_SAFE_INTEGER);
-  const latest = findSalesContextSnapshot(latestComments, salesDealId);
+  const latest = findSalesContextSnapshot(latestComments, resolvedSalesDealId);
   if (latest) return { ok: true, duplicate: true, snapshot: latest };
   await bitrixRestCall('crm.timeline.comment.add', {
     fields: { ENTITY_ID: productionDealId, ENTITY_TYPE: 'deal', COMMENT: salesContextTimelineComment(snapshot) },
@@ -1963,9 +1981,9 @@ app.post('/api/sales-context/robot', async (req, res) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const productionDealId = salesContextId(body.productionDealId || body.production_deal_id || body.deal_id);
   const salesDealId = salesContextId(body.salesDealId || body.sales_deal_id);
-  if (!productionDealId || !salesDealId) return res.status(400).json({ ok: false, error: 'productionDealId and salesDealId are required.' });
+  if (!productionDealId) return res.status(400).json({ ok: false, error: 'productionDealId is required.' });
   if (productionDealId === salesDealId) return res.status(400).json({ ok: false, error: 'Исходная и производственная сделки не могут совпадать.' });
-  const release = salesContextLock.acquire(`${productionDealId}:${salesDealId}`);
+  const release = salesContextLock.acquire(`${productionDealId}:${salesDealId || 'linked-sales-deal'}`);
   if (!release) return res.status(409).json({ ok: false, inProgress: true, error: 'Контекст этой пары сделок уже формируется.' });
   try {
     const result = await createSalesContextSnapshot({ productionDealId, salesDealId });
@@ -1973,7 +1991,7 @@ app.post('/api/sales-context/robot', async (req, res) => {
       ok: true,
       duplicate: result.duplicate,
       productionDealId,
-      salesDealId,
+      salesDealId: result.snapshot.salesDealId,
       sourceCounts: result.snapshot.sourceCounts,
       status: result.snapshot.analysis && result.snapshot.analysis.status,
     });
