@@ -39,11 +39,12 @@ function inspectAudioPayload(contentType, buffer) {
   return { ok: false, reason: `неизвестный формат (${type || 'без content-type'})` };
 }
 
-// A successful STT request, even one with an empty transcript, proves that the
-// current URL was an audio candidate. Do not fan out to alternate download URLs:
+// A successful STT request, even one with an empty transcript, normally proves
+// that the current URL was an audio candidate. Do not fan out in the autopilot:
 // Bitrix may expose the same file through several links and multiply STT calls.
-function shouldTryAlternateAudioUrl(sttRequestSucceeded) {
-  return !sttRequestSucceeded;
+// Sales-context processing opts in when it must exhaust all source recordings.
+function shouldTryAlternateAudioUrl(sttRequestSucceeded, options = {}) {
+  return !sttRequestSucceeded || Boolean(options.tryAfterEmpty);
 }
 
 module.exports = { inspectAudioPayload, shouldTryAlternateAudioUrl };

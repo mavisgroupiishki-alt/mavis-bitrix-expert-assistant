@@ -26,3 +26,7 @@ test('does not fan out to alternate Bitrix download links after STT accepted a r
   assert.equal(shouldTryAlternateAudioUrl(true), false);
   assert.equal(shouldTryAlternateAudioUrl(false), true);
 });
+
+test('allows sales-context processing to exhaust alternate audio URLs after an empty STT result', () => {
+  assert.equal(shouldTryAlternateAudioUrl(true, { tryAfterEmpty: true }), true);
+});

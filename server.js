@@ -1969,7 +1969,7 @@ async function salesContextCallsWithTranscripts(activities) {
         url: '',
         fileName: `sales-call-${activity.ID || transcriptionAttempts}.mp3`,
         activity,
-      }, '[sales-context]');
+      }, '[sales-context]', { tryAfterEmpty: true });
       if (result.ready && !transcriptLooksLikePlaceholder(result.text)) {
         call = { ...call, transcript: salesContextNormalizeText(result.text), transcriptPath: result.source || 'audio', status: 'transcribed', activityText: '' };
       }
@@ -5716,7 +5716,7 @@ async function resolveAllAudioUrlsForActivity(activity, primaryUrl = '') {
   return urls;
 }
 
-async function transcribeCallBestEffort(callRecord, logPrefix = '[autopilot]') {
+async function transcribeCallBestEffort(callRecord, logPrefix = '[autopilot]', options = {}) {
   for (const c of embeddedTranscriptCandidates(callRecord && callRecord.activity)) {
     if (!transcriptLooksLikePlaceholder(c.text)) {
       console.log(`${logPrefix} Использую встроенный текст звонка из ${c.path}, ${c.text.length} символов.`);
@@ -5724,10 +5724,11 @@ async function transcribeCallBestEffort(callRecord, logPrefix = '[autopilot]') {
     }
   }
   const urls = await resolveAllAudioUrlsForActivity(callRecord && callRecord.activity, callRecord && callRecord.url);
+  if (options.tryAfterEmpty) console.log(`${logPrefix} activity=${callRecord && callRecord.activityId || 'unknown'}: кандидатов аудио=${urls.length}.`);
   let lastText = ''; let lastError = null;
   let nonAudioFound = false; let retryableFailureFound = false;
   const retries = Math.max(1, Number(config.autopilotTranscribeRetries || 2));
-  for (const url of urls) {
+  for (const [urlIndex, url] of urls.entries()) {
     let sttRequestSucceeded = false;
     for (let attempt = 1; attempt <= retries; attempt++) {
       try {
@@ -5748,7 +5749,7 @@ async function transcribeCallBestEffort(callRecord, logPrefix = '[autopilot]') {
       }
       if (attempt < retries) await new Promise((r) => setTimeout(r, 1200));
     }
-    if (!shouldTryAlternateAudioUrl(sttRequestSucceeded)) break;
+    if (!shouldTryAlternateAudioUrl(sttRequestSucceeded, options)) break;
   }
   return { text: lastText, source: '', ready: false, error: lastError, permanent: nonAudioFound && !retryableFailureFound };
 }
