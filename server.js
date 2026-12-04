@@ -1712,8 +1712,12 @@ function normalizeSalesContextAnalysis(parsed, fallback, sourceIds = new Set()) 
   const evidenceItems = [...sections.flatMap((section) => section.items), ...salesContextTextList(obj.risks, 16), ...salesContextTextList(obj.openQuestions, 16)];
   if (sourceIds.size && evidenceItems.some((item) => !salesContextHasKnownSource(item, sourceIds))) {
     return {
-      ...fallback,
       status: 'needs_manual_review',
+      summary: salesContextTextList(obj.summary, 12).length ? salesContextTextList(obj.summary, 12) : fallback.summary,
+      sections,
+      risks: salesContextTextList(obj.risks, 16),
+      openQuestions: salesContextTextList(obj.openQuestions, 16),
+      nextSteps: salesContextTextList(obj.nextSteps, 12),
       error: 'ИИ вернул пункты без проверяемой ссылки на комментарий или звонок.',
     };
   }
@@ -1811,7 +1815,7 @@ function salesContextSourceBatches(records, maxChars) {
 }
 
 function salesContextMergeAnalyses(analyses, fallback) {
-  if (!analyses.length || analyses.some((analysis) => analysis.status !== 'ready')) return fallback;
+  if (!analyses.length) return fallback;
   const grouped = new Map();
   analyses.forEach((analysis) => (analysis.sections || []).forEach((section) => {
     const key = `${section.key || ''}:${section.title}`;
@@ -1820,14 +1824,17 @@ function salesContextMergeAnalyses(analyses, fallback) {
     grouped.set(key, current);
   }));
   const unique = (values) => [...new Set(values || [])];
+  const needsManualReview = analyses.some((analysis) => analysis.status !== 'ready');
   return {
-    status: 'ready',
+    status: needsManualReview ? 'needs_manual_review' : 'ready',
     summary: unique(analyses.flatMap((analysis) => analysis.summary)).slice(0, 12),
     sections: [...grouped.values()].map((section) => ({ ...section, items: unique(section.items).slice(0, 20) })).slice(0, 10),
     risks: unique(analyses.flatMap((analysis) => analysis.risks)).slice(0, 16),
     openQuestions: unique(analyses.flatMap((analysis) => analysis.openQuestions)).slice(0, 16),
     nextSteps: unique(analyses.flatMap((analysis) => analysis.nextSteps)).slice(0, 12),
-    error: '',
+    error: needsManualReview
+      ? unique(analyses.map((analysis) => analysis.error).filter(Boolean)).join(' ')
+      : '',
   };
 }
 
@@ -1888,7 +1895,7 @@ ${JSON.stringify({ ...shared, sources }, null, 2)}`;
         ],
       });
       const analysis = normalizeSalesContextAnalysis(safeJsonParse(raw), fallback, sourceIds);
-      if (analysis.status !== 'ready') {
+      if (analysis.status === 'source_only') {
         return salesContextFallbackAnalysis({
           comments,
           calls,
