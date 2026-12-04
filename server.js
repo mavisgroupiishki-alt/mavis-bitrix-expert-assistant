@@ -1671,17 +1671,19 @@ function salesContextCommentSource(comment = {}) {
 function salesContextFallbackNarrative({ comments, calls }) {
   const notes = comments.slice(0, 3).map((comment) => clipText(comment.text, 360)).filter(Boolean);
   const transcribed = calls.filter((call) => call.status === 'transcribed').length;
+  const noSpeech = calls.filter((call) => call.status === 'processed_no_speech').length;
   return [
     notes.length
       ? `В отделе продаж по сделке оставлены комментарии: ${notes.join(' ')}`
       : 'В отделе продаж не найдено текстовых комментариев, поэтому последовательность общения восстановить пока нельзя.',
-    `Для передачи в Производство найдено звонков: ${calls.length}; с доступной расшифровкой: ${transcribed}; без текста: ${calls.length - transcribed}. Договорённости из звонков без расшифровки нужно подтвердить по записи.`
+    `Для передачи в Производство обработано звонков: ${calls.length}; с распознанной речью: ${transcribed}; без распознанной речи: ${noSpeech}; недоступных для обработки: ${calls.length - transcribed - noSpeech}.`
   ];
 }
 
 function salesContextFallbackAnalysis({ comments, calls, aiError = '' }) {
   const transcribed = calls.filter((call) => call.status === 'transcribed');
-  const missing = calls.filter((call) => call.status !== 'transcribed');
+  const noSpeech = calls.filter((call) => call.status === 'processed_no_speech');
+  const missing = calls.filter((call) => call.status === 'missing_transcript');
   return {
     status: aiError ? 'needs_manual_review' : 'source_only',
     narrative: salesContextFallbackNarrative({ comments, calls }),
@@ -1690,7 +1692,7 @@ function salesContextFallbackAnalysis({ comments, calls, aiError = '' }) {
       : ['ИИ-анализ не включён; доступны исходные комментарии и расшифровки, полученные из Bitrix или записи звонка.'],
     sections: [
       { key: 'comments', title: 'Комментарии продаж', items: comments.length ? [`Найдено комментариев: ${comments.length}.`] : ['Комментариев в сделке продаж не найдено.'] },
-      { key: 'calls', title: 'Звонки продаж', items: [`Найдено звонков: ${calls.length}.`, `С расшифровкой: ${transcribed.length}.`, `Без доступного текста: ${missing.length}.`] },
+      { key: 'calls', title: 'Звонки продаж', items: [`Обработано ИИ: ${calls.length}.`, `С распознанной речью: ${transcribed.length}.`, `Без речи в записи: ${noSpeech.length}.`, `Недоступны для обработки: ${missing.length}.`] },
     ],
     risks: missing.length ? ['Не все звонки удалось расшифровать: записи без доступного текста нужно прослушать в Bitrix вручную.'] : [],
     openQuestions: [],
@@ -1794,7 +1796,7 @@ function salesContextSourceRecords(salesFields, comments, calls) {
   const records = (salesFields || []).map((field) => ({ kind: 'field', id: field.key, label: field.label, text: field.value }));
   records.push(...comments.map((comment) => ({ kind: 'comment', id: comment.id, date: comment.date, text: comment.text })));
   calls.forEach((call) => {
-    records.push({ kind: 'call', id: call.id, date: call.date, subject: call.subject, status: call.status, text: call.transcript });
+    records.push({ kind: 'call', id: call.id, date: call.date, subject: call.subject, status: call.status, text: call.status === 'transcribed' ? call.transcript : '' });
     if (call.activityText) records.push({ kind: 'call_activity_note', id: call.id, date: call.date, subject: call.subject, status: 'not_a_transcript', text: call.activityText });
   });
   return records;
@@ -1972,6 +1974,8 @@ async function salesContextCallsWithTranscripts(activities) {
       }, '[sales-context]', { tryAfterEmpty: true });
       if (result.ready && !transcriptLooksLikePlaceholder(result.text)) {
         call = { ...call, transcript: salesContextNormalizeText(result.text), transcriptPath: result.source || 'audio', status: 'transcribed', activityText: '' };
+      } else if (result.processedNoSpeech) {
+        call = { ...call, transcript: 'ИИ обработал все доступные копии записи: разборчивая речь не распознана.', transcriptPath: 'audio:no-speech', status: 'processed_no_speech', activityText: '' };
       }
     }
     calls.push(call);
@@ -1983,7 +1987,7 @@ function salesContextSnapshotCallTranscripts(calls) {
   let remaining = 12000;
   const saved = [];
   for (const call of calls) {
-    if (call.status !== 'transcribed' || !call.transcript || remaining <= 0) continue;
+    if (!['transcribed', 'processed_no_speech'].includes(call.status) || !call.transcript || remaining <= 0) continue;
     const text = clipText(call.transcript, Math.min(2200, remaining));
     if (!text) continue;
     saved.push({ id: call.id, subject: call.subject, text, source: call.transcriptPath || '' });
@@ -2043,8 +2047,10 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId, refre
     sourceCounts: {
       comments: comments.length,
       calls: calls.length,
+      processedCalls: calls.filter((call) => ['transcribed', 'processed_no_speech'].includes(call.status)).length,
       transcribedCalls: calls.filter((call) => call.status === 'transcribed').length,
-      callsWithoutTranscript: calls.filter((call) => call.status !== 'transcribed').length,
+      callsWithoutSpeech: calls.filter((call) => call.status === 'processed_no_speech').length,
+      callsWithoutTranscript: calls.filter((call) => call.status === 'missing_transcript').length,
     },
     callTranscripts: salesContextSnapshotCallTranscripts(calls),
     analysis,
@@ -5726,14 +5732,15 @@ async function transcribeCallBestEffort(callRecord, logPrefix = '[autopilot]', o
   const urls = await resolveAllAudioUrlsForActivity(callRecord && callRecord.activity, callRecord && callRecord.url);
   if (options.tryAfterEmpty) console.log(`${logPrefix} activity=${callRecord && callRecord.activityId || 'unknown'}: кандидатов аудио=${urls.length}.`);
   let lastText = ''; let lastError = null;
-  let nonAudioFound = false; let retryableFailureFound = false;
+  let nonAudioFound = false; let retryableFailureFound = false; let sttRequestSucceeded = false;
   const retries = Math.max(1, Number(config.autopilotTranscribeRetries || 2));
   for (const [urlIndex, url] of urls.entries()) {
-    let sttRequestSucceeded = false;
+    let urlSttRequestSucceeded = false;
     for (let attempt = 1; attempt <= retries; attempt++) {
       try {
         const text = await transcribeAudioUrl(url, callRecord && callRecord.fileName);
         sttRequestSucceeded = true;
+        urlSttRequestSucceeded = true;
         lastText = text;
         if (!transcriptLooksLikePlaceholder(text)) return { text, source: `audio:${attempt}`, ready: true };
         console.warn(`${logPrefix} STT вернул служебную/пустую расшифровку (попытка ${attempt}/${retries}): "${normalizeTranscriptQuality(text).slice(0, 120)}"`);
@@ -5749,9 +5756,9 @@ async function transcribeCallBestEffort(callRecord, logPrefix = '[autopilot]', o
       }
       if (attempt < retries) await new Promise((r) => setTimeout(r, 1200));
     }
-    if (!shouldTryAlternateAudioUrl(sttRequestSucceeded, options)) break;
+    if (!shouldTryAlternateAudioUrl(urlSttRequestSucceeded, options)) break;
   }
-  return { text: lastText, source: '', ready: false, error: lastError, permanent: nonAudioFound && !retryableFailureFound };
+  return { text: lastText, source: '', ready: false, processedNoSpeech: sttRequestSucceeded, error: lastError, permanent: nonAudioFound && !retryableFailureFound };
 }
 
 async function fetchAudioRecording(audioUrl) {

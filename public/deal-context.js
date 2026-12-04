@@ -94,8 +94,8 @@ function renderSnapshot(snapshot) {
       <div class="result-grid">
         <div class="result-field"><span>Комментарии продаж</span>${escapeHtml(counts.comments || 0)}</div>
         <div class="result-field"><span>Звонки продаж</span>${escapeHtml(counts.calls || 0)}</div>
-        <div class="result-field"><span>С расшифровкой</span>${escapeHtml(counts.transcribedCalls || 0)}</div>
-        <div class="result-field"><span>Без расшифровки</span>${escapeHtml(counts.callsWithoutTranscript || 0)}</div>
+        <div class="result-field"><span>Проверено ИИ</span>${escapeHtml(counts.processedCalls || counts.transcribedCalls || 0)}</div>
+        <div class="result-field"><span>С распознанной речью</span>${escapeHtml(counts.transcribedCalls || 0)}</div>
       </div>
     </section>
     <article class="result-card card-action"><h3>Краткий контекст</h3>${renderNarrative(analysis.narrative || analysis.summary)}</article>
@@ -153,7 +153,9 @@ async function loadSources(snapshot) {
     const fallback = note
       ? `<p class="warn">Встроенная расшифровка не найдена. Ниже — текст активности, он не выдан за расшифровку.</p><div class="message-draft">${escapeHtml(note)}</div>`
       : '<p class="warn">Встроенная расшифровка не найдена. Прослушайте запись в карточке исходной сделки.</p>';
-    const transcriptNote = savedTranscript ? '<p class="muted">Расшифровка получена ИИ из записи звонка.</p>' : '';
+    const transcriptNote = savedTranscript && savedTranscript.source === 'audio:no-speech'
+      ? '<p class="muted">ИИ обработал все доступные копии записи: разборчивая речь не распознана.</p>'
+      : savedTranscript ? '<p class="muted">Расшифровка получена ИИ из записи звонка.</p>' : '';
     return `<details class="result-card ${transcript ? 'card-found' : 'card-uncertain'}"><summary><strong>${escapeHtml(call.CREATED || call.DATE_CREATE || '')} · ${escapeHtml(call.SUBJECT || `Звонок #${call.ID || ''}`)}</strong></summary>${transcript ? `${transcriptNote}<div class="message-draft">${escapeHtml(transcript)}</div>` : fallback}</details>`;
   }).join('') : '<p class="muted">Звонки продаж не найдены.</p>';
   const sources = document.getElementById('sources');
