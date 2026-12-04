@@ -157,6 +157,35 @@ function showError(message) {
   error.classList.remove('hidden');
 }
 
+function currentBitrixAuth() {
+  const raw = BX24.getAuth && BX24.getAuth();
+  const accessToken = raw && (raw.access_token || raw.ACCESS_TOKEN);
+  const domain = raw && (raw.domain || raw.DOMAIN);
+  if (!accessToken) throw new Error('Не удалось подтвердить сессию Bitrix. Обновите карточку и повторите.');
+  return { access_token: accessToken, domain: domain || 'mavisgroup.bitrix24.by' };
+}
+
+async function refreshSnapshot() {
+  const button = document.getElementById('reload');
+  button.disabled = true;
+  button.textContent = 'Формируем контекст…';
+  document.getElementById('error').classList.add('hidden');
+  try {
+    const response = await fetch('/api/sales-context/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productionDealId: state.productionDealId, auth: currentBitrixAuth() }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    window.location.reload();
+  } catch (error) {
+    showError(error.message || String(error));
+    button.disabled = false;
+    button.textContent = 'Обновить';
+  }
+}
+
 async function init() {
   await new Promise((resolve) => BX24.init(resolve));
   state.productionDealId = placementDealId();
@@ -178,7 +207,7 @@ async function init() {
   await loadSources(snapshot);
 }
 
-document.getElementById('reload').addEventListener('click', () => window.location.reload());
+document.getElementById('reload').addEventListener('click', refreshSnapshot);
 init().catch((error) => {
   document.getElementById('caption').textContent = 'Контекст не загружен.';
   showError(error.message || String(error));

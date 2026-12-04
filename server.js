@@ -2019,6 +2019,37 @@ app.post('/api/sales-context/robot', async (req, res) => {
   }
 });
 
+// Ручное обновление из вкладки Bitrix. В отличие от робота, браузер не знает
+// служебный токен: подтверждаем текущую сессию Bitrix и разрешаем запуск только
+// администраторам, руководителям и РОП.
+app.post('/api/sales-context/refresh', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const productionDealId = salesContextId(body.productionDealId || body.production_deal_id || body.deal_id);
+  if (!productionDealId) return res.status(400).json({ ok: false, error: 'productionDealId is required.' });
+  try {
+    const actor = await productionTransitionUserFromClientAuth(body.auth);
+    if (!productionTransitionUserAllowed(actor)) return res.status(403).json({ ok: false, error: 'Обновление контекста доступно руководителю, РОП или администратору Bitrix.' });
+    const release = salesContextLock.acquire(`${productionDealId}:linked-sales-deal`);
+    if (!release) return res.status(409).json({ ok: false, inProgress: true, error: 'Контекст этой сделки уже формируется.' });
+    try {
+      const result = await createSalesContextSnapshot({ productionDealId, refresh: true });
+      return res.status(200).json({
+        ok: true,
+        productionDealId,
+        salesDealId: result.snapshot.salesDealId,
+        sourceCounts: result.snapshot.sourceCounts,
+        status: result.snapshot.analysis && result.snapshot.analysis.status,
+        summary: result.snapshot.analysis && result.snapshot.analysis.summary || [],
+      });
+    } finally {
+      release();
+    }
+  } catch (error) {
+    console.error('[sales-context-refresh]', error.message || error);
+    return res.status(500).json({ ok: false, error: error.message || String(error) });
+  }
+});
+
 function dashboardChatArray(value, limit = 6, maxLength = 420) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, limit).map((item) => clipText(String(item || '').trim(), maxLength)).filter(Boolean);
