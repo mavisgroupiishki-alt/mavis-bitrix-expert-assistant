@@ -44,6 +44,7 @@ const { canRetryScanRequestLegacyRecipientBlock, isScanRequestExcludedStage, isS
 const { attestationConfirmationCampaignEmail } = require('./attestation-confirmation-campaign');
 const { VISION_MAX_DOCUMENT_BYTES, visionInputPolicy } = require('./vision-input-policy');
 const { transitionFields, validateProductionTransition } = require('./production-stage-transition');
+const { aiMessageContent } = require('./ai-response-content');
 const {
   SALES_CONTEXT_TAG,
   callSource,
@@ -1588,7 +1589,9 @@ async function callAiChatCompletion({ model, temperature, messages, timeoutMs = 
     const msg = data && data.error && data.error.message ? data.error.message : `HTTP ${response.status}`;
     throw new Error(`${ai.label}: ${msg}`);
   }
-  return data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+  return data && data.choices && data.choices[0] && data.choices[0].message
+    ? aiMessageContent(data.choices[0].message)
+    : '';
 }
 
 app.post('/api/ai/analyze-deal', async (req, res) => {
@@ -1884,7 +1887,15 @@ ${JSON.stringify({ ...shared, sources }, null, 2)}`;
           { role: 'user', content: prompt },
         ],
       });
-      analyses.push(normalizeSalesContextAnalysis(safeJsonParse(raw), fallback, sourceIds));
+      const analysis = normalizeSalesContextAnalysis(safeJsonParse(raw), fallback, sourceIds);
+      if (analysis.status !== 'ready') {
+        return salesContextFallbackAnalysis({
+          comments,
+          calls,
+          aiError: 'ИИ вернул ответ без обязательных структурированных разделов и ссылок на источники.',
+        });
+      }
+      analyses.push(analysis);
     } catch (error) {
       return salesContextFallbackAnalysis({ comments, calls, aiError: error.message || String(error) });
     }
