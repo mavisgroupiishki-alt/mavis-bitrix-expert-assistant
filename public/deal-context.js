@@ -96,7 +96,7 @@ function renderSnapshot(snapshot) {
     <article class="result-card card-risk"><h3>Риски и расхождения</h3>${renderList(analysis.risks, 'Риски в источниках не выделены.')}</article>
     <article class="result-card card-uncertain"><h3>Что уточнить</h3>${renderList(analysis.openQuestions, 'Открытые вопросы не выделены.')}</article>
     <article class="result-card card-action"><h3>Первый следующий шаг</h3>${renderList(analysis.nextSteps, 'Открыть исходные материалы и подтвердить договорённости.')}</article>
-    ${analysis.error ? `<p class="warn">ИИ-анализ не выполнен: ${escapeHtml(analysis.error)}. Доступны первоисточники ниже.</p>` : ''}`;
+    ${analysis.error ? `<p class="warn">ИИ-анализ сформирован, но требует ручной проверки: ${escapeHtml(analysis.error)}. Первоисточники доступны ниже.</p>` : ''}`;
   document.getElementById('context').classList.remove('hidden');
 }
 
