@@ -16,8 +16,9 @@ Every test inbound message and decision MUST be recorded against the test deal w
 
 ## Constraints
 
-- Scope is deal `38072` and the verified phone ending in `5898` only.
-- Wazzup API secrets remain environment variables.
+- The Wazzup pilot remains limited to deal `38072` and the verified phone ending in `5898`.
+- The Sales → Production context feature is allowed to update the existing Bitrix business process that creates production deals; it must not change deal stages or communicate with clients.
+- Wazzup API secrets and the separate Sales Context robot token remain environment variables or protected Bitrix workflow values.
 - Deployment needs explicit user approval.
 
 ## Working process
@@ -28,4 +29,4 @@ Changes require a targeted verification plus review of the Git diff before deplo
 
 This constitution has priority over feature implementation decisions.
 
-**Version**: 1.0.0 | **Ratified**: 2026-09-08 | **Last Amended**: 2026-09-08
+**Version**: 1.1.0 | **Ratified**: 2026-09-08 | **Last Amended**: 2026-12-04

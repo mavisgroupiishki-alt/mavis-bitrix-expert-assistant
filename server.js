@@ -53,6 +53,7 @@ const {
   normalizeText: salesContextNormalizeText,
   serializeSalesContextMarker,
 } = require('./sales-deal-context');
+const { salesContextAutoDealIds, salesContextAutoStartAt } = require('./sales-context-auto');
 const {
   SPK_FIRST_CONTACT_REMINDER_MARKER,
   SPK_FIRST_CONTACT_ESCALATION_MARKER,
@@ -257,6 +258,11 @@ const config = {
   // Робот, который вызывается сразу после создания сделки Производства и
   // переносит проверяемый контекст исходной сделки продаж.
   salesContextRobotToken: process.env.SALES_CONTEXT_ROBOT_TOKEN || '',
+  // Резервный контур: подхватывает новые сделки Производства, если визуальный
+  // робот Bitrix недоступен или ещё не успел отработать.
+  salesContextAutoEnabled: String(process.env.SALES_CONTEXT_AUTO_ENABLED || 'false').toLowerCase() === 'true',
+  salesContextAutoStartAt: salesContextAutoStartAt(process.env.SALES_CONTEXT_AUTO_START_AT),
+  salesContextAutoPollSeconds: Math.max(30, Math.min(300, Number(process.env.SALES_CONTEXT_AUTO_POLL_SECONDS || 60))),
   salesContextAiInputMaxChars: Math.max(10000, Number(process.env.SALES_CONTEXT_AI_INPUT_MAX_CHARS || 100000)),
   salesContextCallTranscriptionEnabled: String(process.env.SALES_CONTEXT_CALL_TRANSCRIPTION_ENABLED || 'false').toLowerCase() === 'true',
   salesContextCallTranscriptionLimit: Math.max(1, Math.min(20, Number(process.env.SALES_CONTEXT_CALL_TRANSCRIPTION_LIMIT || 10))),
@@ -1653,6 +1659,8 @@ function salesContextRobotAuthorized(req) {
 }
 
 const salesContextLock = createInFlightLock();
+const salesContextAutoDeferredUntil = new Map();
+let salesContextAutoCycleRunning = false;
 
 function salesContextId(value) {
   const id = String(value || '').trim();
@@ -2067,6 +2075,41 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId, refre
     fields: { ENTITY_ID: productionDealId, ENTITY_TYPE: 'deal', COMMENT: salesContextTimelineComment(snapshot) },
   });
   return { ok: true, duplicate: false, snapshot };
+}
+
+async function runSalesContextAutoCycle(source = 'interval') {
+  if (!config.salesContextAutoEnabled || !config.salesContextAutoStartAt || salesContextAutoCycleRunning) return;
+  salesContextAutoCycleRunning = true;
+  try {
+    const productionCategoryId = Number(config.productionCategoryId || config.autopilotCategoryId || 28);
+    const deals = await bitrixRestList('crm.deal.list', {
+      filter: { CATEGORY_ID: productionCategoryId, '>=DATE_CREATE': config.salesContextAutoStartAt },
+      select: ['ID', 'TITLE', 'DATE_CREATE'],
+      order: { DATE_CREATE: 'ASC' },
+    }, 100);
+    for (const productionDealId of salesContextAutoDealIds(deals, salesContextAutoDeferredUntil)) {
+      const release = salesContextLock.acquire(`${productionDealId}:linked-sales-deal`);
+      if (!release) continue;
+      try {
+        const result = await createSalesContextSnapshot({ productionDealId });
+        salesContextAutoDeferredUntil.delete(productionDealId);
+        console.log(`[sales-context-auto] ${source}: production=${productionDealId}; sales=${result.snapshot.salesDealId}; duplicate=${Boolean(result.duplicate)}.`);
+      } catch (error) {
+        const message = error.message || String(error);
+        // Новая сделка иногда появляется в списке до заполнения ссылки на ОП.
+        // Не мешаем созданию сделки и пробуем снова позднее, без частых запросов.
+        const delayMs = /не заполнена действующая ссылка/i.test(message) ? 15 * 60 * 1000 : 2 * 60 * 1000;
+        salesContextAutoDeferredUntil.set(productionDealId, Date.now() + delayMs);
+        console.warn(`[sales-context-auto] ${source}: production=${productionDealId}; ${message}`);
+      } finally {
+        release();
+      }
+    }
+  } catch (error) {
+    console.error(`[sales-context-auto] ${source}: ${error.message || error}`);
+  } finally {
+    salesContextAutoCycleRunning = false;
+  }
 }
 
 app.post('/api/sales-context/robot', async (req, res) => {
@@ -18727,6 +18770,15 @@ app.listen(PORT, () => {
     console.log('[spk-first-contact] Подсказку создаёт только робот входа на этап «Эксперт назначен».');
   } else {
     console.log('[autopilot] Фоновый автопилот выключен. Для включения задай AUTOPILOT_ENABLED=true и BITRIX_WEBHOOK_URL в Render.');
+  }
+
+  if (config.bitrixWebhookUrl && config.salesContextAutoEnabled && config.salesContextAutoStartAt) {
+    const salesContextAutoPollMs = config.salesContextAutoPollSeconds * 1000;
+    console.log(`[sales-context-auto] Включён резервный запуск контекста для новых сделок Производства с ${config.salesContextAutoStartAt}; проверка каждые ${config.salesContextAutoPollSeconds} сек.`);
+    setTimeout(() => runSalesContextAutoCycle('startup'), 3000);
+    setInterval(() => runSalesContextAutoCycle('interval'), salesContextAutoPollMs);
+  } else {
+    console.log('[sales-context-auto] Выключен. Для включения нужны BITRIX_WEBHOOK_URL, SALES_CONTEXT_AUTO_ENABLED=true и корректный SALES_CONTEXT_AUTO_START_AT.');
   }
 
   if (config.bitrixWebhookUrl && config.recruitingStageTasksEnabled && config.recruitingTasksEnabled) {
