@@ -53,7 +53,7 @@ const {
   normalizeText: salesContextNormalizeText,
   serializeSalesContextMarker,
 } = require('./sales-deal-context');
-const { salesContextAutoDealIds, salesContextAutoStartAt } = require('./sales-context-auto');
+const { createSalesContextAutoQueue, salesContextAutoStartAt } = require('./sales-context-auto');
 const {
   SPK_FIRST_CONTACT_REMINDER_MARKER,
   SPK_FIRST_CONTACT_ESCALATION_MARKER,
@@ -1659,7 +1659,7 @@ function salesContextRobotAuthorized(req) {
 }
 
 const salesContextLock = createInFlightLock();
-const salesContextAutoDeferredUntil = new Map();
+const salesContextAutoQueue = createSalesContextAutoQueue();
 let salesContextAutoCycleRunning = false;
 
 function salesContextId(value) {
@@ -2082,29 +2082,34 @@ async function runSalesContextAutoCycle(source = 'interval') {
   salesContextAutoCycleRunning = true;
   try {
     const productionCategoryId = Number(config.productionCategoryId || config.autopilotCategoryId || 28);
-    const deals = await bitrixRestList('crm.deal.list', {
-      filter: { CATEGORY_ID: productionCategoryId, '>=DATE_CREATE': config.salesContextAutoStartAt },
-      select: ['ID', 'TITLE', 'DATE_CREATE'],
-      order: { DATE_CREATE: 'ASC' },
-    }, 100);
-    for (const productionDealId of salesContextAutoDealIds(deals, salesContextAutoDeferredUntil)) {
-      const release = salesContextLock.acquire(`${productionDealId}:linked-sales-deal`);
-      if (!release) continue;
-      try {
-        const result = await createSalesContextSnapshot({ productionDealId });
-        salesContextAutoDeferredUntil.delete(productionDealId);
-        console.log(`[sales-context-auto] ${source}: production=${productionDealId}; sales=${result.snapshot.salesDealId}; duplicate=${Boolean(result.duplicate)}.`);
-      } catch (error) {
-        const message = error.message || String(error);
-        // Новая сделка иногда появляется в списке до заполнения ссылки на ОП.
-        // Не мешаем созданию сделки и пробуем снова позднее, без частых запросов.
-        const delayMs = /не заполнена действующая ссылка/i.test(message) ? 15 * 60 * 1000 : 2 * 60 * 1000;
-        salesContextAutoDeferredUntil.set(productionDealId, Date.now() + delayMs);
-        console.warn(`[sales-context-auto] ${source}: production=${productionDealId}; ${message}`);
-      } finally {
-        release();
-      }
-    }
+    await salesContextAutoQueue.run({
+      listPage: (afterId, pageSize) => bitrixRestList('crm.deal.list', {
+        filter: {
+          CATEGORY_ID: productionCategoryId,
+          '>=DATE_CREATE': config.salesContextAutoStartAt,
+          '>ID': afterId,
+        },
+        select: ['ID'],
+        order: { ID: 'ASC' },
+      }, pageSize),
+      onScanError: (error) => console.error(`[sales-context-auto] ${source}: ${error.message || error}`),
+      processDeal: async (productionDealId) => {
+        const release = salesContextLock.acquire(productionDealId);
+        if (!release) return { retryMs: 30_000 };
+        try {
+          const result = await createSalesContextSnapshot({ productionDealId });
+          console.log(`[sales-context-auto] ${source}: production=${productionDealId}; sales=${result.snapshot.salesDealId}; duplicate=${Boolean(result.duplicate)}.`);
+          return { ok: true };
+        } catch (error) {
+          const message = error.message || String(error);
+          const retryMs = /не заполнена действующая ссылка/i.test(message) ? 15 * 60_000 : 2 * 60_000;
+          console.warn(`[sales-context-auto] ${source}: production=${productionDealId}; ${message}`);
+          return { retryMs };
+        } finally {
+          release();
+        }
+      },
+    });
   } catch (error) {
     console.error(`[sales-context-auto] ${source}: ${error.message || error}`);
   } finally {
@@ -2121,7 +2126,7 @@ app.post('/api/sales-context/robot', async (req, res) => {
   const refresh = body.refresh === true || body.refresh === 'true';
   if (!productionDealId) return res.status(400).json({ ok: false, error: 'productionDealId is required.' });
   if (productionDealId === salesDealId) return res.status(400).json({ ok: false, error: 'Исходная и производственная сделки не могут совпадать.' });
-  const release = salesContextLock.acquire(`${productionDealId}:${salesDealId || 'linked-sales-deal'}`);
+  const release = salesContextLock.acquire(productionDealId);
   if (!release) return res.status(409).json({ ok: false, inProgress: true, error: 'Контекст этой пары сделок уже формируется.' });
   try {
     const result = await createSalesContextSnapshot({ productionDealId, salesDealId, refresh });
@@ -2152,7 +2157,7 @@ app.post('/api/sales-context/refresh', async (req, res) => {
   try {
     const actor = await productionTransitionUserFromClientAuth(body.auth);
     if (!productionTransitionUserAllowed(actor)) return res.status(403).json({ ok: false, error: 'Обновление контекста доступно руководителю, РОП или администратору Bitrix.' });
-    const release = salesContextLock.acquire(`${productionDealId}:linked-sales-deal`);
+    const release = salesContextLock.acquire(productionDealId);
     if (!release) return res.status(409).json({ ok: false, inProgress: true, error: 'Контекст этой сделки уже формируется.' });
     try {
       const result = await createSalesContextSnapshot({ productionDealId, refresh: true });
