@@ -258,6 +258,8 @@ const config = {
   // переносит проверяемый контекст исходной сделки продаж.
   salesContextRobotToken: process.env.SALES_CONTEXT_ROBOT_TOKEN || '',
   salesContextAiInputMaxChars: Math.max(10000, Number(process.env.SALES_CONTEXT_AI_INPUT_MAX_CHARS || 100000)),
+  salesContextCallTranscriptionEnabled: String(process.env.SALES_CONTEXT_CALL_TRANSCRIPTION_ENABLED || 'false').toLowerCase() === 'true',
+  salesContextCallTranscriptionLimit: Math.max(1, Math.min(20, Number(process.env.SALES_CONTEXT_CALL_TRANSCRIPTION_LIMIT || 10))),
   // v85: CJM блоки 5–6 запускаются отдельно от старого STAGE_MONITORING_ENABLED.
   collectionControlEnabled: String(process.env.COLLECTION_CONTROL_ENABLED || 'true').toLowerCase() !== 'false',
   selectionControlEnabled: String(process.env.SELECTION_CONTROL_ENABLED || 'true').toLowerCase() !== 'false',
@@ -1666,19 +1668,31 @@ function salesContextCommentSource(comment = {}) {
   };
 }
 
+function salesContextFallbackNarrative({ comments, calls }) {
+  const notes = comments.slice(0, 3).map((comment) => clipText(comment.text, 360)).filter(Boolean);
+  const transcribed = calls.filter((call) => call.status === 'transcribed').length;
+  return [
+    notes.length
+      ? `В отделе продаж по сделке оставлены комментарии: ${notes.join(' ')}`
+      : 'В отделе продаж не найдено текстовых комментариев, поэтому последовательность общения восстановить пока нельзя.',
+    `Для передачи в Производство найдено звонков: ${calls.length}; с доступной расшифровкой: ${transcribed}; без текста: ${calls.length - transcribed}. Договорённости из звонков без расшифровки нужно подтвердить по записи.`
+  ];
+}
+
 function salesContextFallbackAnalysis({ comments, calls, aiError = '' }) {
   const transcribed = calls.filter((call) => call.status === 'transcribed');
   const missing = calls.filter((call) => call.status !== 'transcribed');
   return {
     status: aiError ? 'needs_manual_review' : 'source_only',
+    narrative: salesContextFallbackNarrative({ comments, calls }),
     summary: aiError
       ? ['Структурирование ИИ не выполнено. Эксперту нужно проверить источники вручную.']
-      : ['ИИ-анализ не включён; доступны исходные комментарии и встроенные расшифровки Bitrix.'],
+      : ['ИИ-анализ не включён; доступны исходные комментарии и расшифровки, полученные из Bitrix или записи звонка.'],
     sections: [
       { key: 'comments', title: 'Комментарии продаж', items: comments.length ? [`Найдено комментариев: ${comments.length}.`] : ['Комментариев в сделке продаж не найдено.'] },
-      { key: 'calls', title: 'Звонки продаж', items: [`Найдено звонков: ${calls.length}.`, `Со встроенной расшифровкой: ${transcribed.length}.`, `Требуют ручного прослушивания: ${missing.length}.`] },
+      { key: 'calls', title: 'Звонки продаж', items: [`Найдено звонков: ${calls.length}.`, `С расшифровкой: ${transcribed.length}.`, `Без доступного текста: ${missing.length}.`] },
     ],
-    risks: missing.length ? ['Не все звонки имеют встроенную расшифровку; эти записи нужно прослушать в Bitrix вручную.'] : [],
+    risks: missing.length ? ['Не все звонки удалось расшифровать: записи без доступного текста нужно прослушать в Bitrix вручную.'] : [],
     openQuestions: [],
     nextSteps: ['Открыть источники в отдельной вкладке и проверить факты перед первым контактом с клиентом.'],
     error: aiError,
@@ -1713,6 +1727,7 @@ function normalizeSalesContextAnalysis(parsed, fallback, sourceIds = new Set()) 
   if (sourceIds.size && evidenceItems.some((item) => !salesContextHasKnownSource(item, sourceIds))) {
     return {
       status: 'needs_manual_review',
+      narrative: salesContextTextList(obj.narrative, 2, 1600).length === 2 ? salesContextTextList(obj.narrative, 2, 1600) : fallback.narrative,
       summary: salesContextTextList(obj.summary, 12).length ? salesContextTextList(obj.summary, 12) : fallback.summary,
       sections,
       risks: salesContextTextList(obj.risks, 16),
@@ -1723,6 +1738,7 @@ function normalizeSalesContextAnalysis(parsed, fallback, sourceIds = new Set()) 
   }
   return {
     status: 'ready',
+    narrative: salesContextTextList(obj.narrative, 2, 1600).length === 2 ? salesContextTextList(obj.narrative, 2, 1600) : fallback.narrative,
     summary: salesContextTextList(obj.summary, 12),
     sections,
     risks: salesContextTextList(obj.risks, 16),
@@ -1827,6 +1843,7 @@ function salesContextMergeAnalyses(analyses, fallback) {
   const needsManualReview = analyses.some((analysis) => analysis.status !== 'ready');
   return {
     status: needsManualReview ? 'needs_manual_review' : 'ready',
+    narrative: unique(analyses.flatMap((analysis) => analysis.narrative || [])).slice(0, 2),
     summary: unique(analyses.flatMap((analysis) => analysis.summary)).slice(0, 12),
     sections: [...grouped.values()].map((section) => ({ ...section, items: unique(section.items).slice(0, 20) })).slice(0, 10),
     risks: unique(analyses.flatMap((analysis) => analysis.risks)).slice(0, 16),
@@ -1842,7 +1859,7 @@ async function salesContextReconcileBatches(analyses, fallback, sourceIds) {
   const prompt = `Ты внутренний ассистент отдела Производства MAVIS GROUP. Перед тобой структурированные выводы из всех пакетов одной переданной сделки. Сверь их между собой: если сроки, специалисты, оплата, состав услуги или договорённости расходятся, обязательно вынеси это в risks или openQuestions. Не добавляй новых фактов. Сохрани ссылки на источники каждого факта.
 
 Верни только валидный JSON той же схемы:
-{"summary":["вывод"],"sections":[{"key":"service|payment|terms|specialists|documents|agreements","title":"название","items":["факт; источники: комментарий #ID, звонок #ID или поле UF_CRM_..."]}],"risks":["риск; источники: ..."],"openQuestions":["вопрос; источники: ..."],"nextSteps":["действие"]}
+{"narrative":["первый абзац", "второй абзац"],"summary":["вывод"],"sections":[{"key":"service|payment|terms|specialists|documents|agreements","title":"название","items":["факт; источники: комментарий #ID, звонок #ID или поле UF_CRM_..."]}],"risks":["риск; источники: ..."],"openQuestions":["вопрос; источники: ..."],"nextSteps":["действие"]}
 
 Пакетные выводы:
 ${JSON.stringify(analyses, null, 2)}`;
@@ -1878,10 +1895,10 @@ async function salesContextAiAnalysis({ salesDeal, productionDeal, salesFields, 
   const batches = salesContextSourceBatches(salesContextSourceRecords(salesFields, comments, calls), config.salesContextAiInputMaxChars);
   const analyses = [];
   for (const sources of batches) {
-    const prompt = `Ты внутренний ассистент отдела Производства MAVIS GROUP. Структурируй контекст сделки, переданной из отдела продаж. Используй только подтверждённые сведения из полей, исходных комментариев и встроенных расшифровок Bitrix. Не добавляй факты, даты, специалистов, цены или обещания, которых нет в источниках. Если источники расходятся, фиксируй это как риск или открытый вопрос. Записи со status=missing_transcript не считай расшифрованными. Источники с kind=call_activity_note являются заметкой активности, а не встроенной расшифровкой.
+    const prompt = `Ты внутренний ассистент отдела Производства MAVIS GROUP. Структурируй контекст сделки, переданной из отдела продаж. Используй только подтверждённые сведения из полей, исходных комментариев и расшифровок звонков. Не добавляй факты, даты, специалистов, цены или обещания, которых нет в источниках. Если источники расходятся, фиксируй это как риск или открытый вопрос. Записи со status=missing_transcript не считай расшифрованными. Источники с kind=call_activity_note являются заметкой активности, а не расшифровкой.
 
 Верни только валидный JSON:
-{"summary":["краткие подтверждённые выводы"],"sections":[{"key":"service|payment|terms|specialists|documents|agreements","title":"название раздела","items":["факт; источники: комментарий #ID, звонок #ID или поле UF_CRM_..."]}],"risks":["риск; источники: ..."],"openQuestions":["что нужно уточнить; источники: ..."],"nextSteps":["конкретное действие эксперта"]}
+{"narrative":["первый связный абзац: как шло общение с клиентом, что сначала выяснили и как менялись договорённости", "второй связный абзац: текущая договорённость, вопросы менеджера, что передаётся в Производство и что делать дальше"],"summary":["краткие подтверждённые выводы"],"sections":[{"key":"service|payment|terms|specialists|documents|agreements","title":"название раздела","items":["факт; источники: комментарий #ID, звонок #ID или поле UF_CRM_..."]}],"risks":["риск; источники: ..."],"openQuestions":["что нужно уточнить; источники: ..."],"nextSteps":["конкретное действие эксперта"]}
 
 Исходные данные:
 ${JSON.stringify({ ...shared, sources }, null, 2)}`;
@@ -1924,6 +1941,7 @@ function salesContextCompactSnapshot(snapshot) {
   if (JSON.stringify(snapshot).length <= maxSnapshotChars) return snapshot;
   return {
     ...snapshot,
+    callTranscripts: (snapshot.callTranscripts || []).map((call) => ({ ...call, text: clipText(call.text, 600) })).slice(0, 10),
     compacted: true,
     analysis: {
       status: 'needs_manual_review',
@@ -1935,6 +1953,43 @@ function salesContextCompactSnapshot(snapshot) {
       error: 'snapshot-too-large',
     },
   };
+}
+
+async function salesContextCallsWithTranscripts(activities) {
+  const callActivities = activities.filter(isCallActivity);
+  let transcriptionAttempts = 0;
+  const calls = [];
+  for (const activity of callActivities) {
+    let call = callSource(activity);
+    if (call.status !== 'transcribed' && config.salesContextCallTranscriptionEnabled && transcriptionAttempts < config.salesContextCallTranscriptionLimit) {
+      transcriptionAttempts++;
+      const result = await transcribeCallBestEffort({
+        activityId: activity.ID,
+        subject: activity.SUBJECT,
+        url: '',
+        fileName: `sales-call-${activity.ID || transcriptionAttempts}.mp3`,
+        activity,
+      }, '[sales-context]');
+      if (result.ready && !transcriptLooksLikePlaceholder(result.text)) {
+        call = { ...call, transcript: salesContextNormalizeText(result.text), transcriptPath: result.source || 'audio', status: 'transcribed', activityText: '' };
+      }
+    }
+    calls.push(call);
+  }
+  return calls;
+}
+
+function salesContextSnapshotCallTranscripts(calls) {
+  let remaining = 12000;
+  const saved = [];
+  for (const call of calls) {
+    if (call.status !== 'transcribed' || !call.transcript || remaining <= 0) continue;
+    const text = clipText(call.transcript, Math.min(2200, remaining));
+    if (!text) continue;
+    saved.push({ id: call.id, subject: call.subject, text, source: call.transcriptPath || '' });
+    remaining -= text.length;
+  }
+  return saved;
 }
 
 async function createSalesContextSnapshot({ productionDealId, salesDealId, refresh = false }) {
@@ -1976,7 +2031,7 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId, refre
     }, Number.MAX_SAFE_INTEGER),
   ]);
   const comments = salesCommentsRaw.map(salesContextCommentSource).filter((comment) => comment.text);
-  const calls = activities.filter(isCallActivity).map(callSource);
+  const calls = await salesContextCallsWithTranscripts(activities);
   const salesFields = salesContextBusinessFields(salesDeal, userFields);
   const analysis = await salesContextAiAnalysis({ salesDeal, productionDeal, salesFields, comments, calls });
   let snapshot = {
@@ -1991,6 +2046,7 @@ async function createSalesContextSnapshot({ productionDealId, salesDealId, refre
       transcribedCalls: calls.filter((call) => call.status === 'transcribed').length,
       callsWithoutTranscript: calls.filter((call) => call.status !== 'transcribed').length,
     },
+    callTranscripts: salesContextSnapshotCallTranscripts(calls),
     analysis,
   };
   snapshot = salesContextCompactSnapshot(snapshot);

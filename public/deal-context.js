@@ -76,6 +76,13 @@ function renderList(items, empty = 'Нет') {
     : `<p class="muted">${escapeHtml(empty)}</p>`;
 }
 
+function renderNarrative(paragraphs) {
+  const text = Array.isArray(paragraphs) ? paragraphs.filter(Boolean) : [];
+  return text.length
+    ? text.map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join('')
+    : '<p class="muted">ИИ не сформировал текст передачи.</p>';
+}
+
 function renderSnapshot(snapshot) {
   const analysis = snapshot.analysis || {};
   const counts = snapshot.sourceCounts || {};
@@ -87,11 +94,11 @@ function renderSnapshot(snapshot) {
       <div class="result-grid">
         <div class="result-field"><span>Комментарии продаж</span>${escapeHtml(counts.comments || 0)}</div>
         <div class="result-field"><span>Звонки продаж</span>${escapeHtml(counts.calls || 0)}</div>
-        <div class="result-field"><span>Со встроенной расшифровкой</span>${escapeHtml(counts.transcribedCalls || 0)}</div>
+        <div class="result-field"><span>С расшифровкой</span>${escapeHtml(counts.transcribedCalls || 0)}</div>
         <div class="result-field"><span>Без расшифровки</span>${escapeHtml(counts.callsWithoutTranscript || 0)}</div>
       </div>
     </section>
-    <article class="result-card card-action"><h3>Краткий контекст</h3>${renderList(analysis.summary, 'ИИ не сформировал краткое резюме.')}</article>
+    <article class="result-card card-action"><h3>Краткий контекст</h3>${renderNarrative(analysis.narrative || analysis.summary)}</article>
     ${cards}
     <article class="result-card card-risk"><h3>Риски и расхождения</h3>${renderList(analysis.risks, 'Риски в источниках не выделены.')}</article>
     <article class="result-card card-uncertain"><h3>Что уточнить</h3>${renderList(analysis.openQuestions, 'Открытые вопросы не выделены.')}</article>
@@ -138,16 +145,19 @@ async function loadSources(snapshot) {
   ]);
   const commentHtml = comments.length ? comments.map((comment) => `<details class="result-card"><summary><strong>${escapeHtml(comment.CREATED || '')} · комментарий #${escapeHtml(comment.ID || '')}</strong></summary><div class="message-draft">${escapeHtml(normalizeText(comment.COMMENT || comment.TEXT || ''))}</div></details>`).join('') : '<p class="muted">Комментарии продаж не найдены.</p>';
   const calls = activities.filter(isCall);
+  const savedTranscripts = new Map((snapshot.callTranscripts || []).map((call) => [String(call.id || ''), call]));
   const callHtml = calls.length ? calls.map((call) => {
-    const transcript = embeddedTranscript(call);
+    const savedTranscript = savedTranscripts.get(String(call.ID || call.id || ''));
+    const transcript = embeddedTranscript(call) || (savedTranscript && savedTranscript.text) || '';
     const note = activityText(call);
     const fallback = note
       ? `<p class="warn">Встроенная расшифровка не найдена. Ниже — текст активности, он не выдан за расшифровку.</p><div class="message-draft">${escapeHtml(note)}</div>`
       : '<p class="warn">Встроенная расшифровка не найдена. Прослушайте запись в карточке исходной сделки.</p>';
-    return `<details class="result-card ${transcript ? 'card-found' : 'card-uncertain'}"><summary><strong>${escapeHtml(call.CREATED || call.DATE_CREATE || '')} · ${escapeHtml(call.SUBJECT || `Звонок #${call.ID || ''}`)}</strong></summary>${transcript ? `<div class="message-draft">${escapeHtml(transcript)}</div>` : fallback}</details>`;
+    const transcriptNote = savedTranscript ? '<p class="muted">Расшифровка получена ИИ из записи звонка.</p>' : '';
+    return `<details class="result-card ${transcript ? 'card-found' : 'card-uncertain'}"><summary><strong>${escapeHtml(call.CREATED || call.DATE_CREATE || '')} · ${escapeHtml(call.SUBJECT || `Звонок #${call.ID || ''}`)}</strong></summary>${transcript ? `${transcriptNote}<div class="message-draft">${escapeHtml(transcript)}</div>` : fallback}</details>`;
   }).join('') : '<p class="muted">Звонки продаж не найдены.</p>';
   const sources = document.getElementById('sources');
-  sources.innerHTML = `<article class="result-header"><h3>Первоисточники продаж</h3><p class="muted">Снимок выше не меняется. Ниже — доступные сейчас комментарии и встроенные расшифровки исходной сделки.</p></article><h3>Комментарии</h3>${commentHtml}<h3>Звонки и встроенные расшифровки</h3>${callHtml}`;
+  sources.innerHTML = `<article class="result-header"><h3>Первоисточники продаж</h3><p class="muted">Снимок выше не меняется. Ниже — доступные сейчас комментарии и расшифровки исходной сделки.</p></article><h3>Комментарии</h3>${commentHtml}<h3>Звонки и расшифровки</h3>${callHtml}`;
   sources.classList.remove('hidden');
 }
 
