@@ -5753,11 +5753,36 @@ async function transcribeCallBestEffort(callRecord, logPrefix = '[autopilot]') {
   return { text: lastText, source: '', ready: false, error: lastError, permanent: nonAudioFound && !retryableFailureFound };
 }
 
+async function fetchAudioRecording(audioUrl) {
+  if (!actsTrustedFileUrl(audioUrl)) throw new Error('Аудиозапись должна быть HTTPS-ссылкой из подключённого Bitrix24 или доверенного домена загрузки.');
+  const origin = actsBitrixOrigin();
+  const requestOptions = {
+    method: 'GET',
+    redirect: 'manual',
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; MAVIS-Expert-Assistant/1.0; +https://mavisgroup.by)',
+      'Accept': 'audio/*,application/octet-stream,*/*',
+      'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.7',
+      'Referer': `${origin}/`,
+    },
+  };
+  let nextUrl = audioUrl;
+  for (let redirects = 0; redirects <= 3; redirects++) {
+    const response = await fetch(nextUrl, requestOptions);
+    if (response.status < 300 || response.status >= 400) return response;
+    const location = response.headers.get('location');
+    if (!location) throw new Error(`редирект HTTP ${response.status} без Location`);
+    if (redirects === 3) throw new Error('слишком много редиректов при скачивании аудиозаписи');
+    nextUrl = new URL(location, nextUrl).toString();
+    if (!actsTrustedFileUrl(nextUrl)) throw new Error('редирект на неразрешённый URL скачивания аудиозаписи');
+  }
+  throw new Error('не удалось получить аудиозапись');
+}
+
 async function transcribeAudioUrl(audioUrl, fileName) {
   const ai = resolveTranscribeProvider();
   if (!ai.apiKey) throw new Error('Не задан ключ для расшифровки (TRANSCRIBE_API_KEY / AI_API_KEY).');
-  if (!actsTrustedFileUrl(audioUrl)) throw new Error('Аудиозапись должна быть HTTPS-ссылкой из подключённого Bitrix24 или доверенного домена загрузки.');
-  const audioResp = await fetch(audioUrl, { redirect: 'error' });
+  const audioResp = await fetchAudioRecording(audioUrl);
   if (!audioResp.ok) throw new Error(`Не удалось скачать аудио: HTTP ${audioResp.status}`);
   const declaredSize = Number(audioResp.headers.get('content-length') || 0);
   if (declaredSize > 25 * 1024 * 1024) throw new Error('Аудиозапись больше 25 МБ.');
