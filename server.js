@@ -10007,7 +10007,7 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
   });
 }
 
-app.post('/api/nps/robot-closed', async (req, res) => {
+async function handleNpsRobotClosed(req, res) {
   if (!npsRobotAuthorized(req)) return res.status(403).json({ ok: false, error: 'NPS_ROBOT_TOKEN is required.' });
   try {
     const dealId = fgReqDealId(req);
@@ -10018,11 +10018,12 @@ app.post('/api/nps/robot-closed', async (req, res) => {
     console.error('[nps-robot-closed]', error.message || error);
     res.status(500).json({ ok: false, error: error.message || String(error) });
   }
-});
+}
 
-app.get('/api/nps/robot-closed', (_req, res) => {
-  res.status(405).json({ ok: false, error: 'Используйте POST с NPS_ROBOT_TOKEN.' });
-});
+// Робот Bitrix24 может передать данные запроса как POST или как query-параметры.
+// Оба варианта обязаны содержать NPS_ROBOT_TOKEN; это не открывает endpoint.
+app.post('/api/nps/robot-closed', handleNpsRobotClosed);
+app.get('/api/nps/robot-closed', handleNpsRobotClosed);
 
 
 // v56: акт обработан в проекте "Акты счета" — задача перешла на стадию "Сделано".
