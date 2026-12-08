@@ -9849,22 +9849,46 @@ async function npsAddDealComments(deals, marker, taskId) {
   }));
 }
 
-async function npsAttachBlockToExistingTask(existing, companyName, block, marker) {
+function npsTaskDealIds(task) {
+  const ids = new Set();
+  const add = (value) => {
+    if (Array.isArray(value)) return value.forEach(add);
+    if (value && typeof value === 'object') return Object.values(value).forEach(add);
+    for (const match of String(value || '').matchAll(/D_(\d+)/g)) ids.add(match[1]);
+  };
+  add(task && (task.UF_CRM_TASK || task.ufCrmTask));
+  const description = String(task && (task.DESCRIPTION || task.description) || '');
+  for (const marker of description.matchAll(/\[MAVIS_NPS_BLOCK\]\s+company=\S+\s+expert=\S+\s+deals=([0-9,]+)/g)) {
+    marker[1].split(',').filter(Boolean).forEach((id) => ids.add(id));
+  }
+  return [...ids];
+}
+
+async function npsAttachBlockToExistingTask(existing, companyName, companyId, expertId, block) {
   const taskId = String(existing && (existing.ID || existing.id) || '');
   if (!taskId) return null;
+  const existingIds = new Set(npsTaskDealIds(existing));
+  const mergedIds = [...new Set([...existingIds, ...block.map((other) => String(other.ID))])];
+  const marker = npsBlockMarker(companyId, expertId, mergedIds.map((id) => ({ ID: id })));
   const oldDescription = String(existing.DESCRIPTION || existing.description || '');
+  const newlyLinked = block.filter((other) => !existingIds.has(String(other.ID)));
+  const append = newlyLinked.length
+    ? `\n\nДополнительно связаны сделки:\n${newlyLinked.map((other) => `— ${other.service || 'услуга не указана'}: ${fgDealUrl(other.ID)}`).join('\n')}`
+    : '';
   const description = oldDescription.includes(NPS_BLOCK_MARKER)
-    ? oldDescription.replace(/\[MAVIS_NPS_BLOCK\][^\n]*/, marker)
-    : `${marker}\n\n${oldDescription}`.trim();
+    ? `${oldDescription.replace(/\[MAVIS_NPS_BLOCK\][^\n]*/, marker)}${append}`
+    : `${marker}\n\n${oldDescription}${append}`.trim();
+  const oldTitle = String(existing.TITLE || existing.title || npsTaskTitle(companyName, block));
+  const titleSuffix = [...new Set(newlyLinked.map((other) => other.service).filter((service) => service && !oldTitle.includes(service)))];
   await bitrixRestCall('tasks.task.update', {
     taskId,
     fields: {
-      TITLE: npsTaskTitle(companyName, block),
+      TITLE: titleSuffix.length ? `${oldTitle}, ${titleSuffix.join(', ')}` : oldTitle,
       DESCRIPTION: description,
-      UF_CRM_TASK: block.map((other) => `D_${other.ID}`),
+      UF_CRM_TASK: mergedIds.map((id) => `D_${id}`),
     },
   });
-  return taskId;
+  return { taskId, marker };
 }
 
 async function npsRunInOrder(lockKey, action) {
@@ -9959,10 +9983,9 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
     const existing = await npsFindExistingTask(companyId, expertId, block);
     if (existing) {
       const companyName = await fgGetCompanyName(companyId);
-      const marker = npsBlockMarker(companyId, expertId, block);
-      const taskId = await npsAttachBlockToExistingTask(existing, companyName, block, marker);
-      await npsAddDealComments(block, marker, taskId);
-      return { ok: true, duplicate: true, dealId: String(dealId), taskId, message: 'NPS-задача по этому блоку уже существует и дополнена связями со сделками.' };
+      const attached = await npsAttachBlockToExistingTask(existing, companyName, companyId, expertId, block);
+      await npsAddDealComments(block, attached.marker, attached.taskId);
+      return { ok: true, duplicate: true, dealId: String(dealId), taskId: attached.taskId, message: 'NPS-задача по этому блоку уже существует и дополнена связями со сделками.' };
     }
 
     const companyName = await fgGetCompanyName(companyId);
