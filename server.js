@@ -54,6 +54,7 @@ const {
   serializeSalesContextMarker,
 } = require('./sales-deal-context');
 const { createSalesContextAutoQueue, salesContextAutoStartAt } = require('./sales-context-auto');
+const { isExcludedNpsService, isSuccessfulNpsDeal, npsBlockMarker, npsBlockOverlaps, npsClosedBlock, npsDate, npsTaskTitle, shouldWaitForActiveDeal } = require('./nps-block');
 const {
   SPK_FIRST_CONTACT_REMINDER_MARKER,
   SPK_FIRST_CONTACT_ESCALATION_MARKER,
@@ -450,6 +451,13 @@ const config = {
   actsReconAutoEnabled: String(process.env.ACTS_RECON_AUTO_ENABLED || 'true').toLowerCase() !== 'false',
   actsReconCheckMinutes: Number(process.env.ACTS_RECON_CHECK_MINUTES || 30),
   actsReconSendHourMinsk: Number(process.env.ACTS_RECON_SEND_HOUR_MINSK || 18),
+  // NPS после успешного закрытия Производства. Робот Bitrix передаёт только ID сделки;
+  // все решения о соседних услугах и защите от дублей остаются на сервере.
+  npsTasksEnabled: String(process.env.NPS_TASKS_ENABLED || 'false').toLowerCase() === 'true',
+  npsRobotToken: process.env.NPS_ROBOT_TOKEN || '',
+  npsProjectId: Number(process.env.NPS_PROJECT_ID || 114),
+  npsResponsibleId: process.env.NPS_RESPONSIBLE_ID || '2272',
+  npsWindowDays: boundedPositiveInteger(process.env.NPS_WINDOW_DAYS || 30, 30, 90),
 };
 
 // Прямой вызов Bitrix REST через входящий вебхук — нужен, потому что вебхук Wazzup может прийти,
@@ -473,11 +481,12 @@ async function bitrixRestCall(method, params = {}, options = {}) {
       || /я отправил ход работы клиенту/i.test(title)
       || (/не смог отправить ход работы клиенту/i.test(title) && config.autopilotDeliveryFailureTasksEnabled);
     const isRecruitingTask = /^НАЙМ:/i.test(title) && config.recruitingTasksEnabled;
-    if (!isForemanTask && !isActsTask && !isCoreAssistantTask && !isRecruitingTask) {
+    const isNpsTask = /^NPS\s+/i.test(title) && config.npsTasksEnabled;
+    if (!isForemanTask && !isActsTask && !isCoreAssistantTask && !isRecruitingTask && !isNpsTask) {
       console.log(`[tasks] blocked by SERVER_TASKS_ENABLED=false: ${title || 'без названия'}`);
       return { task: { id: null, blocked: true } };
     }
-    const kind = isActsTask ? 'acts' : (isForemanTask ? 'foreman' : (isRecruitingTask ? 'recruiting' : 'core-assistant'));
+    const kind = isActsTask ? 'acts' : (isForemanTask ? 'foreman' : (isRecruitingTask ? 'recruiting' : (isNpsTask ? 'nps' : 'core-assistant')));
     console.log(`[tasks] allowed as ${kind} task: ${title || 'без названия'}`);
   }
   if (!config.bitrixWebhookUrl) throw new Error('BITRIX_WEBHOOK_URL не задан в Render Environment — без него сервер не может сам обращаться к Bitrix.');
@@ -9769,6 +9778,227 @@ app.post('/api/acts/robot-closed', async (req, res) => {
 
 app.get('/api/acts/robot-closed', async (req, res) => {
   res.status(405).json({ ok: false, error: 'Используйте POST с ACTS_ROBOT_TOKEN.' });
+});
+
+// NPS: один блок близко закрывающихся основных услуг = одна задача в проекте «Сбор NPS».
+// Услуги подбора/аттестации специалиста намеренно исключены как из создания, так и из ожидания:
+// они не могут задерживать NPS по другой закрытой услуге компании.
+const npsRunningBlocks = new Map();
+const NPS_BLOCK_MARKER = '[MAVIS_NPS_BLOCK]';
+
+function npsRobotAuthorized(req) {
+  return Boolean(config.npsRobotToken) && requestMatchesToken(req, config.npsRobotToken);
+}
+
+function npsCloseDate(deal) {
+  return npsDate(deal && (deal.CLOSEDATE || deal.DATE_MODIFY || deal.MOVED_TIME));
+}
+
+function npsStageNameById(stages, stageId) {
+  const found = (stages || []).find((stage) => String(stage.STATUS_ID || stage.statusId || stage.ID || stage.id) === String(stageId));
+  return fgText(found && (found.NAME || found.name || found.TITLE || found.title));
+}
+
+function npsService(deal) {
+  return fgProductionService(deal);
+}
+
+function npsIsSameExpert(deal, expertId) {
+  return String(deal && deal.ASSIGNED_BY_ID || '') === String(expertId || '');
+}
+
+async function npsFindExistingTask(companyId, expertId, deals) {
+  const matchTask = (task) => {
+    const text = `${task && (task.DESCRIPTION || task.description) || ''}\n${task && (task.TITLE || task.title) || ''}`;
+    return text.includes(NPS_BLOCK_MARKER) && npsBlockOverlaps(text, companyId, expertId, deals);
+  };
+  for (const deal of deals) {
+    try {
+      const linked = await bitrixRestList('tasks.task.list', {
+        filter: { GROUP_ID: config.npsProjectId, UF_CRM_TASK: `D_${deal.ID}` },
+        select: ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'GROUP_ID', 'UF_CRM_TASK'],
+        order: { ID: 'DESC' },
+      }, 100);
+      const found = linked.find(matchTask);
+      if (found) return found;
+    } catch (error) {
+      console.warn(`[nps] поиск дубля по сделке ${deal.ID} не сработал: ${error.message}`);
+    }
+  }
+  // Если задача была вручную перепривязана в Bitrix, служебный маркер всё равно не даст создать дубль.
+  try {
+    const projectTasks = await bitrixRestList('tasks.task.list', {
+      filter: { GROUP_ID: config.npsProjectId },
+      select: ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'GROUP_ID', 'UF_CRM_TASK'],
+      order: { ID: 'DESC' },
+    }, 1000);
+    return projectTasks.find(matchTask) || null;
+  } catch (error) {
+    console.warn(`[nps] резервный поиск дубля не сработал: ${error.message}`);
+    return null;
+  }
+}
+
+async function npsAddDealComments(deals, marker, taskId) {
+  await Promise.all(deals.map(async (deal) => {
+    try {
+      await fgAddCommentOnce(deal.ID, marker, `Создана общая NPS-задача: ${taskId ? `#${taskId}` : 'ID не вернулся'}.`);
+    } catch (error) {
+      console.warn(`[nps] комментарий в сделку ${deal.ID} не добавлен: ${error.message}`);
+    }
+  }));
+}
+
+async function npsAttachBlockToExistingTask(existing, companyName, block, marker) {
+  const taskId = String(existing && (existing.ID || existing.id) || '');
+  if (!taskId) return null;
+  const oldDescription = String(existing.DESCRIPTION || existing.description || '');
+  const description = oldDescription.includes(NPS_BLOCK_MARKER)
+    ? oldDescription.replace(/\[MAVIS_NPS_BLOCK\][^\n]*/, marker)
+    : `${marker}\n\n${oldDescription}`.trim();
+  await bitrixRestCall('tasks.task.update', {
+    taskId,
+    fields: {
+      TITLE: npsTaskTitle(companyName, block),
+      DESCRIPTION: description,
+      UF_CRM_TASK: block.map((other) => `D_${other.ID}`),
+    },
+  });
+  return taskId;
+}
+
+async function npsRunInOrder(lockKey, action) {
+  const previous = npsRunningBlocks.get(lockKey) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const queued = previous.catch(() => {}).then(() => gate);
+  npsRunningBlocks.set(lockKey, queued);
+  await previous.catch(() => {});
+  try {
+    return await action();
+  } finally {
+    release();
+    if (npsRunningBlocks.get(lockKey) === queued) npsRunningBlocks.delete(lockKey);
+  }
+}
+
+async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
+  if (!config.npsTasksEnabled) return { ok: false, skipped: true, message: 'NPS_TASKS_ENABLED=false' };
+  const categoryId = Number(config.productionCategoryId || 28);
+  const deal = await bitrixRestCall('crm.deal.get', { id: dealId });
+  if (!deal || String(deal.CATEGORY_ID) !== String(categoryId)) {
+    throw new Error(`Сделка ${dealId} не найдена или не из воронки производства ${categoryId}`);
+  }
+  if (!isSuccessfulNpsDeal(deal)) {
+    return { ok: false, skipped: true, dealId: String(dealId), message: 'Сделка ещё не закрыта успешно.' };
+  }
+  const service = npsService(deal);
+  if (!service || isExcludedNpsService(service)) {
+    return { ok: true, skipped: true, dealId: String(dealId), message: 'Услуга исключена из NPS.' };
+  }
+  const companyId = String(deal.COMPANY_ID || '');
+  const expertId = String(deal.ASSIGNED_BY_ID || '');
+  if (!companyId || !expertId) {
+    return { ok: false, skipped: true, dealId: String(dealId), message: 'Для NPS нужны компания и ответственный эксперт.' };
+  }
+  const currentCloseDate = npsCloseDate(deal);
+  if (!currentCloseDate) throw new Error(`У закрытой сделки ${dealId} нет даты закрытия.`);
+
+  const lockKey = `${companyId}:${expertId}`;
+  return npsRunInOrder(lockKey, async () => {
+    const closeDateField = await productionExpectedCloseDateFieldCode();
+    const [stages, activeDeals, closedDeals] = await Promise.all([
+      bitrixRestCall('crm.dealcategory.stage.list', { id: categoryId }),
+      bitrixRestList('crm.deal.list', {
+        filter: { CATEGORY_ID: categoryId, COMPANY_ID: companyId, CLOSED: 'N' },
+        order: { DATE_MODIFY: 'DESC' },
+        select: ['ID', 'TITLE', 'STAGE_ID', 'ASSIGNED_BY_ID', 'COMPANY_ID', closeDateField, config.serviceFieldCode || 'UF_CRM_1765113071'],
+      }, 500),
+      bitrixRestList('crm.deal.list', {
+        filter: {
+          CATEGORY_ID: categoryId,
+          COMPANY_ID: companyId,
+          CLOSED: 'Y',
+          STAGE_SEMANTIC_ID: 'S',
+          '>=CLOSEDATE': new Date(currentCloseDate.getTime() - config.npsWindowDays * 86400000).toISOString().slice(0, 19),
+        },
+        order: { CLOSEDATE: 'ASC' },
+        select: ['ID', 'TITLE', 'CLOSEDATE', 'DATE_MODIFY', 'ASSIGNED_BY_ID', 'COMPANY_ID', config.serviceFieldCode || 'UF_CRM_1765113071'],
+      }, 500),
+    ]);
+
+    const blockingDeals = activeDeals.filter((other) => {
+      if (!npsIsSameExpert(other, expertId)) return false;
+      const otherService = npsService(other);
+      // Услуги подбора и аттестации не задерживают NPS независимо от стадии 6/7/9/10.
+      if (!otherService || isExcludedNpsService(otherService)) return false;
+      return shouldWaitForActiveDeal({
+        expectedCloseDate: other[closeDateField],
+        stageName: npsStageNameById(stages, other.STAGE_ID),
+        windowDays: config.npsWindowDays,
+      });
+    });
+    if (blockingDeals.length) {
+      return {
+        ok: true,
+        skipped: true,
+        dealId: String(dealId),
+        message: 'Ожидаются близкие к завершению основные услуги.',
+        blockingDealIds: blockingDeals.map((other) => String(other.ID)),
+      };
+    }
+
+    const allClosed = [...closedDeals, deal]
+      .filter((other, index, rows) => rows.findIndex((row) => String(row.ID) === String(other.ID)) === index)
+      .filter((other) => npsIsSameExpert(other, expertId) && !isExcludedNpsService(npsService(other)))
+      .map((other) => ({ ...other, service: npsService(other), closeDate: npsCloseDate(other) }));
+    const block = npsClosedBlock(allClosed, currentCloseDate, config.npsWindowDays);
+    if (!block.some((other) => String(other.ID) === String(dealId))) block.push({ ...deal, service, closeDate: currentCloseDate });
+    block.sort((a, b) => npsCloseDate(a) - npsCloseDate(b));
+
+    const existing = await npsFindExistingTask(companyId, expertId, block);
+    if (existing) {
+      const companyName = await fgGetCompanyName(companyId);
+      const marker = npsBlockMarker(companyId, expertId, block);
+      const taskId = await npsAttachBlockToExistingTask(existing, companyName, block, marker);
+      await npsAddDealComments(block, marker, taskId);
+      return { ok: true, duplicate: true, dealId: String(dealId), taskId, message: 'NPS-задача по этому блоку уже существует и дополнена связями со сделками.' };
+    }
+
+    const companyName = await fgGetCompanyName(companyId);
+    const expertName = await fgGetUserLabel(expertId);
+    const marker = npsBlockMarker(companyId, expertId, block);
+    const title = npsTaskTitle(companyName, block);
+    const description = `${marker}\n\nСвязаться с клиентом для расчёта NPS.\n\nКомпания: ${companyName || companyId}\nЭксперт: ${expertName || expertId}\nУслуги блока:\n${block.map((other) => `— ${other.service || 'услуга не указана'}: ${fgDealUrl(other.ID)}`).join('\n')}`;
+    const created = await bitrixRestCall('tasks.task.add', { fields: {
+      TITLE: title,
+      DESCRIPTION: description,
+      RESPONSIBLE_ID: String(config.npsResponsibleId),
+      GROUP_ID: Number(config.npsProjectId),
+      PRIORITY: 1,
+      UF_CRM_TASK: block.map((other) => `D_${other.ID}`),
+    } });
+    const taskId = created && created.task && (created.task.id || created.task.ID);
+    await npsAddDealComments(block, marker, taskId);
+    return { ok: true, event: 'nps_task_created', source, dealId: String(dealId), taskId: taskId ? String(taskId) : null, blockDealIds: block.map((other) => String(other.ID)), title };
+  });
+}
+
+app.post('/api/nps/robot-closed', async (req, res) => {
+  if (!npsRobotAuthorized(req)) return res.status(403).json({ ok: false, error: 'NPS_ROBOT_TOKEN is required.' });
+  try {
+    const dealId = fgReqDealId(req);
+    if (!dealId) return res.status(400).json({ ok: false, error: 'deal_id не передан' });
+    const result = await npsCreateTaskAfterClose(dealId);
+    res.status(result.ok ? 200 : 422).json(result);
+  } catch (error) {
+    console.error('[nps-robot-closed]', error.message || error);
+    res.status(500).json({ ok: false, error: error.message || String(error) });
+  }
+});
+
+app.get('/api/nps/robot-closed', (_req, res) => {
+  res.status(405).json({ ok: false, error: 'Используйте POST с NPS_ROBOT_TOKEN.' });
 });
 
 
