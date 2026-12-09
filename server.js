@@ -581,18 +581,18 @@ function productionDateFieldLabel(field) {
 
 let productionExpectedCloseDateFieldCodeCached = '';
 
-async function productionExpectedCloseDateFieldCode() {
+async function productionExpectedCloseDateFieldCode(options = {}) {
   if (config.productionExpectedCloseDateFieldCode) return config.productionExpectedCloseDateFieldCode;
   if (productionExpectedCloseDateFieldCodeCached) return productionExpectedCloseDateFieldCodeCached;
   const matchesExpectedCloseDate = (item) => /предполагаем\S*\s+дат\S*\s+закрытия\s+продукта/i.test(productionDateFieldLabel(item));
-  const fields = await bitrixRestList('crm.deal.userfield.list', {}, 500);
+  const fields = await bitrixRestList('crm.deal.userfield.list', {}, 500, options);
   let field = fields.find(matchesExpectedCloseDate);
 
   // Некоторые порталы не возвращают все пользовательские поля в
   // crm.deal.userfield.list, хотя они доступны в карточке сделки. В таком
   // случае crm.deal.fields — надёжный резервный источник с кодом поля.
   if (!field) {
-    const dealFields = await bitrixRestCall('crm.deal.fields', {});
+    const dealFields = await bitrixRestCall('crm.deal.fields', {}, options);
     field = Object.entries(dealFields || {}).map(([fieldName, item]) => ({
       ...(item || {}),
       FIELD_NAME: fieldName,
@@ -9900,7 +9900,7 @@ function npsIsSameExpert(deal, expertId) {
   return String(deal && deal.ASSIGNED_BY_ID || '') === String(expertId || '');
 }
 
-async function npsFindExistingTask(companyId, expertId, deals) {
+async function npsFindExistingTask(companyId, expertId, deals, options = {}) {
   const matchTask = (task) => {
     const text = `${task && (task.DESCRIPTION || task.description) || ''}\n${task && (task.TITLE || task.title) || ''}`;
     return text.includes(NPS_BLOCK_MARKER) && npsBlockOverlaps(text, companyId, expertId, deals);
@@ -9911,7 +9911,7 @@ async function npsFindExistingTask(companyId, expertId, deals) {
         filter: { GROUP_ID: config.npsProjectId, UF_CRM_TASK: `D_${deal.ID}` },
         select: ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'GROUP_ID', 'UF_CRM_TASK'],
         order: { ID: 'DESC' },
-      }, 100);
+      }, 100, options);
       const found = linked.find(matchTask);
       if (found) return found;
     } catch (error) {
@@ -9924,7 +9924,7 @@ async function npsFindExistingTask(companyId, expertId, deals) {
       filter: { GROUP_ID: config.npsProjectId },
       select: ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'GROUP_ID', 'UF_CRM_TASK'],
       order: { ID: 'DESC' },
-    }, 1000);
+    }, 1000, options);
     return projectTasks.find(matchTask) || null;
   } catch (error) {
     console.warn(`[nps] резервный поиск дубля не сработал: ${error.message}`);
@@ -10001,8 +10001,11 @@ async function npsRunInOrder(lockKey, action) {
 
 async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
   if (!config.npsTasksEnabled) return { ok: false, skipped: true, message: 'NPS_TASKS_ENABLED=false' };
+  // Внешний Bitrix REST иногда отвечает бесконечно долго. NPS должен завершиться
+  // с понятной ошибкой, а не заблокировать обработку следующих закрытий.
+  const restOptions = { timeoutMs: 15 * 1000, deadlineAt: Date.now() + 45 * 1000 };
   const categoryId = Number(config.productionCategoryId || 28);
-  const deal = await bitrixRestCall('crm.deal.get', { id: dealId });
+  const deal = await bitrixRestCall('crm.deal.get', { id: dealId }, restOptions);
   if (!deal || String(deal.CATEGORY_ID) !== String(categoryId)) {
     throw new Error(`Сделка ${dealId} не найдена или не из воронки производства ${categoryId}`);
   }
@@ -10023,14 +10026,14 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
 
   const lockKey = `${companyId}:${expertId}`;
   return npsRunInOrder(lockKey, async () => {
-    const closeDateField = await productionExpectedCloseDateFieldCode();
+    const closeDateField = await productionExpectedCloseDateFieldCode(restOptions);
     const [stages, activeDeals, closedDeals] = await Promise.all([
-      bitrixRestCall('crm.dealcategory.stage.list', { id: categoryId }),
+      bitrixRestCall('crm.dealcategory.stage.list', { id: categoryId }, restOptions),
       bitrixRestList('crm.deal.list', {
         filter: { CATEGORY_ID: categoryId, COMPANY_ID: companyId, CLOSED: 'N' },
         order: { DATE_MODIFY: 'DESC' },
         select: ['ID', 'TITLE', 'STAGE_ID', 'ASSIGNED_BY_ID', 'COMPANY_ID', closeDateField, config.serviceFieldCode || 'UF_CRM_1765113071'],
-      }, 500),
+      }, 500, restOptions),
       bitrixRestList('crm.deal.list', {
         filter: {
           CATEGORY_ID: categoryId,
@@ -10041,7 +10044,7 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
         },
         order: { CLOSEDATE: 'ASC' },
         select: ['ID', 'TITLE', 'CLOSEDATE', 'DATE_MODIFY', 'ASSIGNED_BY_ID', 'COMPANY_ID', config.serviceFieldCode || 'UF_CRM_1765113071'],
-      }, 500),
+      }, 500, restOptions),
     ]);
 
     const blockingDeals = activeDeals.filter((other) => {
@@ -10073,7 +10076,7 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
     if (!block.some((other) => String(other.ID) === String(dealId))) block.push({ ...deal, service, closeDate: currentCloseDate });
     block.sort((a, b) => npsCloseDate(a) - npsCloseDate(b));
 
-    const existing = await npsFindExistingTask(companyId, expertId, block);
+    const existing = await npsFindExistingTask(companyId, expertId, block, restOptions);
     if (existing) {
       const companyName = await fgGetCompanyName(companyId);
       const attached = await npsAttachBlockToExistingTask(existing, companyName, companyId, expertId, block);
@@ -19187,10 +19190,15 @@ app.listen(PORT, () => {
   if (config.npsTestCloseDealId && config.bitrixWebhookUrl) {
     setTimeout(async () => {
       try {
-        const deal = await bitrixRestCall('crm.deal.get', { id: config.npsTestCloseDealId });
+        const deal = await bitrixRestCall('crm.deal.get', { id: config.npsTestCloseDealId }, { timeoutMs: 15 * 1000 });
         const categoryId = Number(config.productionCategoryId || 28);
-        if (!deal || String(deal.CATEGORY_ID) !== String(categoryId) || isSuccessfulNpsDeal(deal)) {
-          console.log(`[nps] test-close deal=${config.npsTestCloseDealId}: skipped (not an open production deal).`);
+        if (!deal || String(deal.CATEGORY_ID) !== String(categoryId)) {
+          console.log(`[nps] test-close deal=${config.npsTestCloseDealId}: skipped (not a production deal).`);
+          return;
+        }
+        if (isSuccessfulNpsDeal(deal)) {
+          const result = await npsCreateTaskAfterClose(config.npsTestCloseDealId, 'controlled-test');
+          console.log(`[nps] test-close deal=${config.npsTestCloseDealId}: ${result.event || result.message || 'ok'}.`);
           return;
         }
         await bitrixRestCall('crm.deal.update', {
