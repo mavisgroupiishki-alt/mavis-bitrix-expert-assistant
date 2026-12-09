@@ -570,8 +570,11 @@ function productionDateFieldLabel(field) {
     .toLocaleLowerCase('ru-RU');
 }
 
+let productionExpectedCloseDateFieldCodeCached = '';
+
 async function productionExpectedCloseDateFieldCode() {
   if (config.productionExpectedCloseDateFieldCode) return config.productionExpectedCloseDateFieldCode;
+  if (productionExpectedCloseDateFieldCodeCached) return productionExpectedCloseDateFieldCodeCached;
   const matchesExpectedCloseDate = (item) => /предполагаем\S*\s+дат\S*\s+закрытия\s+продукта/i.test(productionDateFieldLabel(item));
   const fields = await bitrixRestList('crm.deal.userfield.list', {}, 500);
   let field = fields.find(matchesExpectedCloseDate);
@@ -588,6 +591,7 @@ async function productionExpectedCloseDateFieldCode() {
   }
   const code = String(field && (field.FIELD_NAME || field.fieldName || field.NAME || field.name) || '').trim();
   if (!code) throw new Error('В Bitrix24 не найдено поле «Предполагаемая дата закрытия продукта».');
+  productionExpectedCloseDateFieldCodeCached = code;
   return code;
 }
 
@@ -10035,7 +10039,9 @@ async function handleNpsRobotClosed(req, res) {
   try {
     const dealId = npsRobotDealId(req);
     if (!dealId) return res.status(400).json({ ok: false, error: 'deal_id не передан' });
+    console.log(`[nps] received robot callback for deal=${dealId}`);
     const result = await npsCreateTaskAfterClose(dealId);
+    console.log(`[nps] completed robot callback for deal=${dealId}: ${result.event || result.message || 'ok'}`);
     res.status(result.ok ? 200 : 422).json(result);
   } catch (error) {
     console.error('[nps-robot-closed]', error.message || error);
