@@ -9817,6 +9817,63 @@ function npsRobotDealId(req) {
   });
 }
 
+// Системное событие ONCRMDEALUPDATE приходит при КАЖДОМ изменении сделки,
+// включая повторное закрытие после случайного возврата на этап. Это устраняет
+// ограничение робота Bitrix24, который может не запускаться второй раз для
+// уже обработанной сделки. Само событие подписывается из локального приложения
+// (event.bind требует OAuth-приложение, а не входящий вебхук).
+const NPS_BITRIX_UPDATE_EVENT = 'ONCRMDEALUPDATE';
+
+function npsEventHandlerUrl() {
+  const baseUrl = String(config.actsPublicBaseUrl || '').replace(/\/+$/, '');
+  if (!baseUrl || !config.npsRobotToken) return '';
+  const url = new URL('/api/nps/bitrix-deal-updated', `${baseUrl}/`);
+  url.searchParams.set('token', config.npsRobotToken);
+  return url.toString();
+}
+
+async function npsClientRestCall(rawAuth, method, params = {}) {
+  const auth = rawAuth && typeof rawAuth === 'object' ? rawAuth : {};
+  const accessToken = String(auth.access_token || auth.ACCESS_TOKEN || '').trim();
+  // Проверяем живую Bitrix-сессию и ограничиваем портал до того, как сделаем
+  // REST-вызов с OAuth-токеном пользователя.
+  const actor = await productionTransitionUserFromClientAuth(auth);
+  if (!productionTransitionUserAllowed(actor)) {
+    throw new Error('У вас нет права подключать системное событие NPS.');
+  }
+  const response = await fetch(`https://${config.bitrixPortalHost}/rest/${method}.json`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...params, auth: accessToken }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error) {
+    const message = data && (data.error_description || data.error) || `HTTP ${response.status}`;
+    throw new Error(`Bitrix REST ${method}: ${message}`);
+  }
+  return data.result;
+}
+
+async function npsBindDealUpdateEvent(rawAuth) {
+  if (!config.npsTasksEnabled) throw new Error('NPS_TASKS_ENABLED=false');
+  const handler = npsEventHandlerUrl();
+  if (!handler) throw new Error('Не заданы публичный адрес или NPS_ROBOT_TOKEN для события NPS.');
+
+  const registered = await npsClientRestCall(rawAuth, 'event.get');
+  const existing = (Array.isArray(registered) ? registered : []).find((item) =>
+    String(item && (item.event || item.EVENT) || '').toUpperCase() === NPS_BITRIX_UPDATE_EVENT &&
+    String(item && (item.handler || item.HANDLER) || '') === handler
+  );
+  if (existing) return { ok: true, alreadyBound: true };
+
+  await npsClientRestCall(rawAuth, 'event.bind', {
+    event: NPS_BITRIX_UPDATE_EVENT,
+    handler,
+    event_type: 'online',
+  });
+  return { ok: true, alreadyBound: false };
+}
+
 function npsCloseDate(deal) {
   return npsDate(deal && (deal.CLOSEDATE || deal.DATE_MODIFY || deal.MOVED_TIME));
 }
@@ -10049,10 +10106,49 @@ async function handleNpsRobotClosed(req, res) {
   }
 }
 
+async function handleNpsBitrixDealUpdated(req, res) {
+  if (!npsRobotAuthorized(req)) return res.status(403).json({ ok: false, error: 'NPS_ROBOT_TOKEN is required.' });
+  try {
+    const dealId = npsRobotDealId(req);
+    if (!dealId) return res.status(400).json({ ok: false, error: 'ID сделки не передан в событии Bitrix.' });
+
+    // ONCRMDEALUPDATE срабатывает для всех воронок и для любого сохранения.
+    // Фильтруем до NPS-расчёта, чтобы чужие сделки и открытые этапы не создавали
+    // ошибок и не расходовали лишние запросы к проекту.
+    const deal = await bitrixRestCall('crm.deal.get', { id: dealId });
+    const categoryId = Number(config.productionCategoryId || 28);
+    if (!deal || String(deal.CATEGORY_ID) !== String(categoryId) || !isSuccessfulNpsDeal(deal)) {
+      return res.json({ ok: true, skipped: true, dealId: String(dealId), message: 'Сделка не является успешно закрытой сделкой Производства.' });
+    }
+
+    console.log(`[nps] received Bitrix update event for successful deal=${dealId}`);
+    const result = await npsCreateTaskAfterClose(dealId, 'bitrix-deal-update-event');
+    console.log(`[nps] completed Bitrix update event for deal=${dealId}: ${result.event || result.message || 'ok'}`);
+    return res.status(result.ok ? 200 : 422).json(result);
+  } catch (error) {
+    console.error('[nps-bitrix-deal-updated]', error.message || error);
+    return res.status(500).json({ ok: false, error: error.message || String(error) });
+  }
+}
+
+// Вызов доступен только из установленного локального приложения Bitrix и
+// проверяет OAuth-сессию пользователя. Токен NPS остаётся только на сервере.
+app.post('/api/nps/bind-deal-update-event', async (req, res) => {
+  try {
+    const result = await npsBindDealUpdateEvent(req.body && req.body.auth);
+    console.log(`[nps] Bitrix update event ${result.alreadyBound ? 'already bound' : 'bound'}`);
+    return res.json(result);
+  } catch (error) {
+    console.error('[nps-bind-deal-update-event]', error.message || error);
+    return res.status(422).json({ ok: false, error: error.message || String(error) });
+  }
+});
+
 // Робот Bitrix24 может передать данные запроса как POST или как query-параметры.
 // Оба варианта обязаны содержать NPS_ROBOT_TOKEN; это не открывает endpoint.
 app.post('/api/nps/robot-closed', handleNpsRobotClosed);
 app.get('/api/nps/robot-closed', handleNpsRobotClosed);
+app.post('/api/nps/bitrix-deal-updated', handleNpsBitrixDealUpdated);
 
 
 // v56: акт обработан в проекте "Акты счета" — задача перешла на стадию "Сделано".

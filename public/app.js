@@ -6641,4 +6641,26 @@ if (managerDashboard) {
   if (journalSearch) journalSearch.addEventListener('input', (e) => { state.journalSearch = e.target.value; renderDeals(); });
 }
 
+// Подписка на системное событие ставится один раз из контекста локального
+// приложения Bitrix. После этого закрытие сделки будет обработано и при
+// повторном переводе в «Успешно закрыта», независимо от одноразового робота.
+async function ensureNpsDealUpdateEvent() {
+  try {
+    const auth = currentBitrixAuth();
+    const response = await fetch('/api/nps/bind-deal-update-event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auth }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    console.info(`[nps] событие обновления сделки ${data.alreadyBound ? 'уже подключено' : 'подключено'}`);
+  } catch (error) {
+    // Не прерываем работу ассистента: ошибка подписки отображается в консоли,
+    // а обычный робот NPS остаётся резервным источником запуска.
+    console.warn('[nps] не удалось подключить событие обновления сделки:', error.message || error);
+  }
+}
+
+ensureNpsDealUpdateEvent();
 init();
