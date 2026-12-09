@@ -10528,6 +10528,39 @@ async function actsResolveTaskFiles(task) {
   return { files, chatId, chatError, taskResultError, diskErrors };
 }
 
+// The operational dashboard has deliberately limited Bitrix scopes.  In the
+// new task UI an act uploaded to the conversation is an IM-chat file rather
+// than UF_TASK_WEBDAV_FILES, so resolve only that narrow fact here where the
+// existing assistant already has the required IM access.  This endpoint never
+// downloads a file or sends a message.
+function actsTaskFilesBridgeAllowed(req) {
+  return tokenMatches(process.env.ACTS_TASK_FILES_BRIDGE_TOKEN, req.get('x-mavis-acts-bridge'));
+}
+
+app.post('/api/internal/acts-task-files', async (req, res) => {
+  if (!actsTaskFilesBridgeAllowed(req)) return res.status(403).json({ ok: false, error: 'Forbidden.' });
+  const taskId = String(req.body && (req.body.task_id || req.body.taskId) || '').trim();
+  if (!/^\d+$/.test(taskId)) return res.status(400).json({ ok: false, error: 'task_id is required.' });
+  try {
+    const raw = await bitrixRestCall('tasks.task.get', {
+      taskId: Number(taskId),
+      select: ['ID', 'TITLE', 'GROUP_ID', 'CHAT_ID', 'UF_TASK_WEBDAV_FILES'],
+    });
+    const task = raw && (raw.task || raw.TASK || raw);
+    if (!task || String(actsTaskField(task, ['groupId', 'GROUP_ID', 'group_id']) || '') !== String(config.actsProjectId)) {
+      return res.status(404).json({ ok: false, error: 'Acts task not found.' });
+    }
+    const resolved = await actsResolveTaskFiles(task);
+    const files = (resolved.files || [])
+      .filter((file) => /^\d+$/.test(String(file && file.id || '')))
+      .map((file) => ({ id: String(file.id), name: actsCleanText(file.name || ''), source: String(file.source || '') }));
+    return res.json({ ok: true, task_id: taskId, files });
+  } catch (error) {
+    console.warn(`[acts-task-files-bridge] task=${taskId}: ${error.message || error}`);
+    return res.status(502).json({ ok: false, error: 'Unable to resolve task files.' });
+  }
+});
+
 
 function actsPickBestFileForClient(files) {
   const usable = (files || []).filter((f) => f && f.url);
