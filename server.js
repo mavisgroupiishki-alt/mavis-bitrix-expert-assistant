@@ -458,6 +458,10 @@ const config = {
   npsProjectId: Number(process.env.NPS_PROJECT_ID || 114),
   npsResponsibleId: process.env.NPS_RESPONSIBLE_ID || '2272',
   npsWindowDays: boundedPositiveInteger(process.env.NPS_WINDOW_DAYS || 30, 30, 90),
+  // Руководителю приходит одно уведомление по каждому успешно закрытому
+  // продукту, если NPS намеренно не создаётся по правилам ниже.
+  npsSkipNotifyTanyaEnabled: String(process.env.NPS_SKIP_NOTIFY_TANYA_ENABLED || 'true').toLowerCase() !== 'false',
+  npsSkipNotifyTanyaUserId: String(process.env.NPS_SKIP_NOTIFY_TANYA_USER_ID || '2182'),
   // Страховка на случай, когда Bitrix не повторяет робот после возврата сделки
   // из успеха. Следим только за новой CLOSEDATE: обычное редактирование уже
   // закрытой сделки не является событием NPS.
@@ -9180,13 +9184,13 @@ async function fgLoadDealComments(dealId, limit = 20) {
   }
 }
 
-async function fgTimelineHasMarker(dealId, marker, limit = 50) {
+async function fgTimelineHasMarker(dealId, marker, limit = 50, options = {}) {
   try {
     const comments = await bitrixRestList('crm.timeline.comment.list', {
       filter: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal' },
       order: { ID: 'DESC' },
       select: ['ID','COMMENT'],
-    }, limit);
+    }, limit, options);
     return comments.some((c) => String(c.COMMENT || '').includes(marker));
   } catch (_) {
     return false;
@@ -9216,9 +9220,9 @@ async function actsSignedDeliveryState(dealId, sentMarker, pendingMarker, retryA
   }
 }
 
-async function fgAddCommentOnce(dealId, marker, comment) {
-  if (await fgTimelineHasMarker(dealId, marker)) return false;
-  await bitrixRestCall('crm.timeline.comment.add', { fields: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal', COMMENT: `${marker}\n${comment}` } });
+async function fgAddCommentOnce(dealId, marker, comment, options = {}) {
+  if (await fgTimelineHasMarker(dealId, marker, 50, options)) return false;
+  await bitrixRestCall('crm.timeline.comment.add', { fields: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal', COMMENT: `${marker}\n${comment}` } }, options);
   return true;
 }
 
@@ -9996,6 +10000,64 @@ async function npsRunInOrder(lockKey, action) {
   }
 }
 
+const NPS_SKIP_NOTIFY_MARKER = '[MAVIS_NPS_SKIP_NOTIFY]';
+
+function npsSkipNotifyMarker(deal, reasonCode) {
+  const closedAt = String(deal && (deal.CLOSEDATE || deal.DATE_MODIFY || '') || '').slice(0, 19) || 'unknown';
+  return `${NPS_SKIP_NOTIFY_MARKER} deal=${String(deal && deal.ID || '')} closed=${closedAt} reason=${reasonCode}`;
+}
+
+function npsSkipBlockingLines(blockingDeals, stages, closeDateField) {
+  return (blockingDeals || []).map((other) => {
+    const service = npsService(other) || 'услуга не указана';
+    const stage = npsStageNameById(stages, other.STAGE_ID) || other.STAGE_ID || 'стадия не указана';
+    const expectedDate = String(closeDateField && other[closeDateField] || '').slice(0, 10);
+    return `— ${service}, сделка #${other.ID}: ${stage}${expectedDate ? `, предполагаемое закрытие ${expectedDate}` : ', дата не заполнена'}`;
+  });
+}
+
+async function npsNotifyTanyaAboutSkippedTask({ deal, reasonCode, reason, blockingDeals = [], stages = [], closeDateField = '', restOptions = {} }) {
+  if (!config.npsSkipNotifyTanyaEnabled || !deal || !deal.ID) return false;
+  const marker = npsSkipNotifyMarker(deal, reasonCode);
+  if (await fgTimelineHasMarker(deal.ID, marker, 50, restOptions)) return false;
+
+  const lines = [
+    'NPS-задача не создана',
+    '',
+    `Компания: ${deal.TITLE || deal.COMPANY_TITLE || `сделка #${deal.ID}`}`,
+    `Услуга: ${npsService(deal) || 'не указана'}`,
+    `Причина: ${reason}`,
+  ];
+  const blockers = npsSkipBlockingLines(blockingDeals, stages, closeDateField);
+  if (blockers.length) lines.push('', 'Ожидаются сделки:', ...blockers);
+  lines.push('', `Сделка: ${fgDealUrl(deal.ID)}`);
+  const message = lines.join('\n');
+
+  try {
+    await bitrixRestCall('im.notify.personal.add', {
+      USER_ID: Number(config.npsSkipNotifyTanyaUserId),
+      MESSAGE: message,
+      MESSAGE_OUT: message,
+    }, restOptions);
+  } catch (personalError) {
+    try {
+      await bitrixRestCall('im.message.add', {
+        DIALOG_ID: String(config.npsSkipNotifyTanyaUserId),
+        MESSAGE: message,
+      }, restOptions);
+    } catch (messageError) {
+      console.warn(`[nps] Татьяну не удалось уведомить о пропуске NPS по сделке ${deal.ID}: ${messageError.message || personalError.message}`);
+      return false;
+    }
+  }
+
+  await fgAddCommentOnce(deal.ID, marker, `NPS-задача не создана. Причина: ${reason}`, restOptions).catch((error) =>
+    console.warn(`[nps] Не удалось записать причину пропуска NPS в сделку ${deal.ID}: ${error.message || error}`)
+  );
+  console.log(`[nps] Татьяна уведомлена: NPS по сделке ${deal.ID} не создана (${reasonCode}).`);
+  return true;
+}
+
 async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
   if (!config.npsTasksEnabled) return { ok: false, skipped: true, message: 'NPS_TASKS_ENABLED=false' };
   // Внешний Bitrix REST иногда отвечает бесконечно долго. NPS должен завершиться
@@ -10011,11 +10073,23 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
   }
   const service = npsService(deal);
   if (!service || isExcludedNpsService(service)) {
+    await npsNotifyTanyaAboutSkippedTask({
+      deal,
+      reasonCode: 'excluded-service',
+      reason: 'услуга исключена из NPS (подбор специалиста или аттестация специалиста).',
+      restOptions,
+    });
     return { ok: true, skipped: true, dealId: String(dealId), message: 'Услуга исключена из NPS.' };
   }
   const companyId = String(deal.COMPANY_ID || '');
   const expertId = String(deal.ASSIGNED_BY_ID || '');
   if (!companyId || !expertId) {
+    await npsNotifyTanyaAboutSkippedTask({
+      deal,
+      reasonCode: 'missing-company-or-expert',
+      reason: 'не заполнена компания или ответственный эксперт.',
+      restOptions,
+    });
     return { ok: false, skipped: true, dealId: String(dealId), message: 'Для NPS нужны компания и ответственный эксперт.' };
   }
   const currentCloseDate = npsCloseDate(deal);
@@ -10056,6 +10130,15 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
       });
     });
     if (blockingDeals.length) {
+      await npsNotifyTanyaAboutSkippedTask({
+        deal,
+        reasonCode: 'waiting-for-nearby-service',
+        reason: 'есть другая основная услуга этого же эксперта, которая близка к завершению; NPS будет создана после закрытия блока услуг.',
+        blockingDeals,
+        stages,
+        closeDateField,
+        restOptions,
+      });
       return {
         ok: true,
         skipped: true,
