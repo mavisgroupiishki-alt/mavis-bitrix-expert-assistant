@@ -458,6 +458,11 @@ const config = {
   npsProjectId: Number(process.env.NPS_PROJECT_ID || 114),
   npsResponsibleId: process.env.NPS_RESPONSIBLE_ID || '2272',
   npsWindowDays: boundedPositiveInteger(process.env.NPS_WINDOW_DAYS || 30, 30, 90),
+  // Резервный источник запуска: Bitrix иногда не повторяет робот или
+  // не доставляет системное событие после возврата сделки из успеха.
+  npsClosedPollEnabled: String(process.env.NPS_CLOSED_POLL_ENABLED || 'true').toLowerCase() !== 'false',
+  npsClosedPollIntervalMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_POLL_INTERVAL_MINUTES || 1, 1, 10),
+  npsClosedPollLookbackMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_POLL_LOOKBACK_MINUTES || 10, 2, 60),
 };
 
 // Прямой вызов Bitrix REST через входящий вебхук — нужен, потому что вебхук Wazzup может прийти,
@@ -10091,6 +10096,35 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
   });
 }
 
+let npsClosedPollRunning = false;
+
+async function npsProcessRecentlyClosedDeals(source = 'poll') {
+  if (!config.npsTasksEnabled || !config.npsClosedPollEnabled || npsClosedPollRunning) return;
+  npsClosedPollRunning = true;
+  try {
+    const categoryId = Number(config.productionCategoryId || 28);
+    const since = new Date(Date.now() - config.npsClosedPollLookbackMinutes * 60 * 1000)
+      .toISOString().slice(0, 19);
+    const deals = await bitrixRestList('crm.deal.list', {
+      filter: { CATEGORY_ID: categoryId, CLOSED: 'Y', '>=DATE_MODIFY': since },
+      order: { DATE_MODIFY: 'DESC' },
+      select: ['ID', 'STAGE_ID', 'STAGE_SEMANTIC_ID', 'CLOSED', 'DATE_MODIFY'],
+    }, 100);
+    const successful = deals.filter(isSuccessfulNpsDeal);
+    console.log(`[nps] closed-deal ${source}: candidates=${successful.length}; since=${since}`);
+    for (const deal of successful) {
+      try {
+        const result = await npsCreateTaskAfterClose(String(deal.ID), `closed-deal-${source}`);
+        console.log(`[nps] closed-deal ${source} deal=${deal.ID}: ${result.event || result.message || 'ok'}`);
+      } catch (error) {
+        console.error(`[nps] closed-deal ${source} deal=${deal.ID} failed: ${error.message || error}`);
+      }
+    }
+  } finally {
+    npsClosedPollRunning = false;
+  }
+}
+
 async function handleNpsRobotClosed(req, res) {
   if (!npsRobotAuthorized(req)) return res.status(403).json({ ok: false, error: 'NPS_ROBOT_TOKEN is required.' });
   try {
@@ -19105,6 +19139,18 @@ app.listen(PORT, () => {
     }, docReturnPollMs);
   } else {
     console.log('[doc-return] Автоконтроль выключен: нужен DOC_RETURN_ENABLED=true и BITRIX_WEBHOOK_URL.');
+  }
+  if (config.npsTasksEnabled && config.npsClosedPollEnabled && config.bitrixWebhookUrl) {
+    const npsPollMs = config.npsClosedPollIntervalMinutes * 60 * 1000;
+    console.log(`[nps] Резервный контроль успешных закрытий включён: каждые ${config.npsClosedPollIntervalMinutes} мин., окно ${config.npsClosedPollLookbackMinutes} мин.`);
+    setTimeout(() => npsProcessRecentlyClosedDeals('startup').catch((error) =>
+      console.error(`[nps] closed-deal startup failed: ${error.message || error}`)
+    ), 15 * 1000);
+    setInterval(() => npsProcessRecentlyClosedDeals('interval').catch((error) =>
+      console.error(`[nps] closed-deal interval failed: ${error.message || error}`)
+    ), npsPollMs);
+  } else {
+    console.log('[nps] Резервный контроль успешных закрытий выключен.');
   }
   console.log(`MAVIS Bitrix Expert Assistant v150 is running on port ${PORT}`);
   console.log(`[startup] ACTS_FILE_PIPELINE_V135=ON; ACTS_PUSH_V150=NEW_CLOSED_DEALS_ONLY; exact-inbound-binding=quoted-message/chat/channel/unique-fallback; historical-push-cutoff=${config.actsPushNewOnlyAfterIso}; human-reply-first=true; diag=/api/acts-smart-dialog/diag`);
