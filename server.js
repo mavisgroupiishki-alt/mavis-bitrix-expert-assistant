@@ -10400,9 +10400,10 @@ function actsCollectRawFileRefs(task) {
   return refs;
 }
 
-async function actsResolveTaskFiles(task) {
+async function actsResolveTaskFiles(task, options = {}) {
+  const chatOnly = options.chatOnly === true;
   const taskId = String(actsTaskField(task, ['id','ID']) || '').trim();
-  const rawFields = [
+  const rawFields = chatOnly ? [] : [
     actsTaskField(task, ['ufTaskWebdavFiles','UF_TASK_WEBDAV_FILES','files','FILES','attachments','ATTACHMENTS']),
     ...actsCollectRawFileRefs(task).map((x) => x.value),
   ];
@@ -10466,13 +10467,17 @@ async function actsResolveTaskFiles(task) {
     return false;
   }
 
-  // 1) Классические вложения задачи.
-  for (const id of [...ids].slice(0, 20)) await resolveDiskFile(id, 'task-webdav');
+  // 1) Классические вложения и результат задачи нужны обычной доставке, но не
+  // защищённому bridge: он вызывается только после того, как эти источники уже
+  // оказались пусты в дашборде.
+  if (!chatOnly) {
+    for (const id of [...ids].slice(0, 20)) await resolveDiskFile(id, 'task-webdav');
+  }
 
   // 2) v65: результат задачи. Метод работает в task scope и может вернуть files[] даже когда
   // UF_TASK_WEBDAV_FILES пуст, а чат недоступен вебхуку.
   let taskResultError = '';
-  if (taskId) {
+  if (!chatOnly && taskId) {
     try {
       const resultsRaw = await bitrixRestCall('tasks.task.result.list', { taskId: Number(taskId) });
       const results = Array.isArray(resultsRaw) ? resultsRaw : (resultsRaw && Array.isArray(resultsRaw.items) ? resultsRaw.items : []);
@@ -10521,9 +10526,11 @@ async function actsResolveTaskFiles(task) {
     console.log(`[acts-files] task=${taskId || '?'}: CHAT_ID не получен`);
   }
 
-  for (const name of names) {
-    const clean = actsCleanText(name);
-    if (clean && !files.some((f) => f.name === clean)) addFile({ id: '', attachedId: '', name: clean, url: '', source: 'task-name-only' });
+  if (!chatOnly) {
+    for (const name of names) {
+      const clean = actsCleanText(name);
+      if (clean && !files.some((f) => f.name === clean)) addFile({ id: '', attachedId: '', name: clean, url: '', source: 'task-name-only' });
+    }
   }
   return { files, chatId, chatError, taskResultError, diskErrors };
 }
@@ -10550,7 +10557,7 @@ app.post('/api/internal/acts-task-files', async (req, res) => {
     if (!task || String(actsTaskField(task, ['groupId', 'GROUP_ID', 'group_id']) || '') !== String(config.actsProjectId)) {
       return res.status(404).json({ ok: false, error: 'Acts task not found.' });
     }
-    const resolved = await actsResolveTaskFiles(task);
+    const resolved = await actsResolveTaskFiles(task, { chatOnly: true });
     const files = (resolved.files || [])
       .filter((file) => /^\d+$/.test(String(file && file.id || '')))
       .map((file) => ({ id: String(file.id), name: actsCleanText(file.name || ''), source: String(file.source || '') }));
