@@ -6670,5 +6670,17 @@ async function ensureNpsDealUpdateEvent() {
   }
 }
 
+// Локальное приложение было создано с отдельной страницей установки. Без
+// installFinish Bitrix сохраняет event.bind, но не отправляет уведомления из
+// очереди. Повторный вызов после завершённой установки безопасен.
+function finishBitrixInstallIfNeeded() {
+  try {
+    if (window.BX24 && typeof BX24.installFinish === 'function') BX24.installFinish();
+  } catch (error) {
+    console.warn('[nps] не удалось завершить установку приложения:', error.message || error);
+  }
+}
+
+finishBitrixInstallIfNeeded();
 ensureNpsDealUpdateEvent();
 init();
