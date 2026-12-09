@@ -464,9 +464,6 @@ const config = {
   npsClosedWatchEnabled: String(process.env.NPS_CLOSED_WATCH_ENABLED || 'true').toLowerCase() !== 'false',
   npsClosedWatchIntervalMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_WATCH_INTERVAL_MINUTES || 1, 1, 10),
   npsClosedWatchLookbackMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_WATCH_LOOKBACK_MINUTES || 15, 5, 60),
-  // Временный контролируемый запуск для согласованной тестовой сделки.
-  // Без явного ID не выполняется и на боевые закрытия не влияет.
-  npsTestCloseDealId: String(process.env.NPS_TEST_CLOSE_DEAL_ID || '').trim(),
 };
 
 // Прямой вызов Bitrix REST через входящий вебхук — нужен, потому что вебхук Wazzup может прийти,
@@ -19186,30 +19183,6 @@ app.listen(PORT, () => {
     ), npsWatchMs);
   } else {
     console.log('[nps] Контроль новых успешных закрытий выключен.');
-  }
-  if (config.npsTestCloseDealId && config.bitrixWebhookUrl) {
-    setTimeout(async () => {
-      try {
-        const deal = await bitrixRestCall('crm.deal.get', { id: config.npsTestCloseDealId }, { timeoutMs: 15 * 1000 });
-        const categoryId = Number(config.productionCategoryId || 28);
-        if (!deal || String(deal.CATEGORY_ID) !== String(categoryId)) {
-          console.log(`[nps] test-close deal=${config.npsTestCloseDealId}: skipped (not a production deal).`);
-          return;
-        }
-        if (isSuccessfulNpsDeal(deal)) {
-          const result = await npsCreateTaskAfterClose(config.npsTestCloseDealId, 'controlled-test');
-          console.log(`[nps] test-close deal=${config.npsTestCloseDealId}: ${result.event || result.message || 'ok'}.`);
-          return;
-        }
-        await bitrixRestCall('crm.deal.update', {
-          id: config.npsTestCloseDealId,
-          fields: { STAGE_ID: `C${categoryId}:WON` },
-        });
-        console.log(`[nps] test-close deal=${config.npsTestCloseDealId}: moved to successful closure.`);
-      } catch (error) {
-        console.error(`[nps] test-close failed: ${error.message || error}`);
-      }
-    }, 35 * 1000);
   }
   console.log(`MAVIS Bitrix Expert Assistant v150 is running on port ${PORT}`);
   console.log(`[startup] ACTS_FILE_PIPELINE_V135=ON; ACTS_PUSH_V150=NEW_CLOSED_DEALS_ONLY; exact-inbound-binding=quoted-message/chat/channel/unique-fallback; historical-push-cutoff=${config.actsPushNewOnlyAfterIso}; human-reply-first=true; diag=/api/acts-smart-dialog/diag`);
