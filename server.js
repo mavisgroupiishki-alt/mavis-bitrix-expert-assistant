@@ -458,6 +458,12 @@ const config = {
   npsProjectId: Number(process.env.NPS_PROJECT_ID || 114),
   npsResponsibleId: process.env.NPS_RESPONSIBLE_ID || '2272',
   npsWindowDays: boundedPositiveInteger(process.env.NPS_WINDOW_DAYS || 30, 30, 90),
+  // Страховка на случай, когда Bitrix не повторяет робот после возврата сделки
+  // из успеха. Следим только за новой CLOSEDATE: обычное редактирование уже
+  // закрытой сделки не является событием NPS.
+  npsClosedWatchEnabled: String(process.env.NPS_CLOSED_WATCH_ENABLED || 'true').toLowerCase() !== 'false',
+  npsClosedWatchIntervalMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_WATCH_INTERVAL_MINUTES || 1, 1, 10),
+  npsClosedWatchLookbackMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_WATCH_LOOKBACK_MINUTES || 15, 5, 60),
 };
 
 // Прямой вызов Bitrix REST через входящий вебхук — нужен, потому что вебхук Wazzup может прийти,
@@ -10091,6 +10097,63 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
   });
 }
 
+let npsClosedWatchRunning = false;
+let npsClosedWatchSeeded = false;
+const npsClosedWatchSeen = new Map();
+
+function npsClosedWatchSignature(deal) {
+  const closeDate = String(deal && deal.CLOSEDATE || '').trim();
+  return closeDate ? `${String(deal.ID)}:${closeDate}` : '';
+}
+
+function npsTrimClosedWatchSeen() {
+  const cutoff = Date.now() - (config.npsClosedWatchLookbackMinutes + 10) * 60 * 1000;
+  for (const [signature, seenAt] of npsClosedWatchSeen.entries()) {
+    if (seenAt < cutoff) npsClosedWatchSeen.delete(signature);
+  }
+}
+
+async function npsWatchNewClosures(source = 'interval') {
+  if (!config.npsTasksEnabled || !config.npsClosedWatchEnabled || npsClosedWatchRunning) return;
+  npsClosedWatchRunning = true;
+  try {
+    const categoryId = Number(config.productionCategoryId || 28);
+    const since = new Date(Date.now() - config.npsClosedWatchLookbackMinutes * 60 * 1000)
+      .toISOString().slice(0, 19);
+    const deals = await bitrixRestList('crm.deal.list', {
+      filter: { CATEGORY_ID: categoryId, CLOSED: 'Y', '>=CLOSEDATE': since },
+      order: { CLOSEDATE: 'DESC' },
+      select: ['ID', 'STAGE_ID', 'STAGE_SEMANTIC_ID', 'CLOSED', 'CLOSEDATE'],
+    }, 100);
+    const successful = deals.filter((deal) => isSuccessfulNpsDeal(deal) && npsClosedWatchSignature(deal));
+
+    // После рестарта не обрабатываем исторические закрытия: они лишь задают
+    // исходную точку. Тем самым перезапуск сервиса никогда не создаст NPS задним
+    // числом из-за комментария или другого изменения карточки.
+    if (!npsClosedWatchSeeded) {
+      for (const deal of successful) npsClosedWatchSeen.set(npsClosedWatchSignature(deal), Date.now());
+      npsClosedWatchSeeded = true;
+      console.log(`[nps] close-watch ${source}: baseline=${successful.length}; since=${since}`);
+      return;
+    }
+
+    const fresh = successful.filter((deal) => !npsClosedWatchSeen.has(npsClosedWatchSignature(deal)));
+    for (const deal of successful) npsClosedWatchSeen.set(npsClosedWatchSignature(deal), Date.now());
+    npsTrimClosedWatchSeen();
+    if (fresh.length) console.log(`[nps] close-watch ${source}: new-closures=${fresh.map((deal) => deal.ID).join(',')}`);
+    for (const deal of fresh) {
+      try {
+        const result = await npsCreateTaskAfterClose(String(deal.ID), 'close-watch');
+        console.log(`[nps] close-watch deal=${deal.ID}: ${result.event || result.message || 'ok'}`);
+      } catch (error) {
+        console.error(`[nps] close-watch deal=${deal.ID} failed: ${error.message || error}`);
+      }
+    }
+  } finally {
+    npsClosedWatchRunning = false;
+  }
+}
+
 async function handleNpsRobotClosed(req, res) {
   if (!npsRobotAuthorized(req)) return res.status(403).json({ ok: false, error: 'NPS_ROBOT_TOKEN is required.' });
   try {
@@ -19105,6 +19168,18 @@ app.listen(PORT, () => {
     }, docReturnPollMs);
   } else {
     console.log('[doc-return] Автоконтроль выключен: нужен DOC_RETURN_ENABLED=true и BITRIX_WEBHOOK_URL.');
+  }
+  if (config.npsTasksEnabled && config.npsClosedWatchEnabled && config.bitrixWebhookUrl) {
+    const npsWatchMs = config.npsClosedWatchIntervalMinutes * 60 * 1000;
+    console.log(`[nps] Контроль новых успешных закрытий включён: каждые ${config.npsClosedWatchIntervalMinutes} мин., окно ${config.npsClosedWatchLookbackMinutes} мин.`);
+    setTimeout(() => npsWatchNewClosures('startup').catch((error) =>
+      console.error(`[nps] close-watch startup failed: ${error.message || error}`)
+    ), 15 * 1000);
+    setInterval(() => npsWatchNewClosures('interval').catch((error) =>
+      console.error(`[nps] close-watch interval failed: ${error.message || error}`)
+    ), npsWatchMs);
+  } else {
+    console.log('[nps] Контроль новых успешных закрытий выключен.');
   }
   console.log(`MAVIS Bitrix Expert Assistant v150 is running on port ${PORT}`);
   console.log(`[startup] ACTS_FILE_PIPELINE_V135=ON; ACTS_PUSH_V150=NEW_CLOSED_DEALS_ONLY; exact-inbound-binding=quoted-message/chat/channel/unique-fallback; historical-push-cutoff=${config.actsPushNewOnlyAfterIso}; human-reply-first=true; diag=/api/acts-smart-dialog/diag`);
