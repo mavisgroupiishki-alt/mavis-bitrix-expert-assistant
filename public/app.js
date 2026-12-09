@@ -6646,7 +6646,15 @@ if (managerDashboard) {
 // повторном переводе в «Успешно закрыта», независимо от одноразового робота.
 async function ensureNpsDealUpdateEvent() {
   try {
-    const auth = currentBitrixAuth();
+    // Этот код выполняется в общем блоке приложения, поэтому не используем
+    // helper из локального блока карточки сделки.
+    const rawAuth = window.BX24 && typeof BX24.getAuth === 'function' ? BX24.getAuth() : null;
+    const accessToken = rawAuth && (rawAuth.access_token || rawAuth.ACCESS_TOKEN);
+    if (!accessToken) throw new Error('Не удалось прочитать сессию Bitrix.');
+    const auth = {
+      access_token: accessToken,
+      domain: rawAuth.domain || rawAuth.DOMAIN || 'mavisgroup.bitrix24.by',
+    };
     const response = await fetch('/api/nps/bind-deal-update-event', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
