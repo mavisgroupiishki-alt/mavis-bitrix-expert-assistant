@@ -463,11 +463,12 @@ const config = {
   npsSkipNotifyTanyaEnabled: String(process.env.NPS_SKIP_NOTIFY_TANYA_ENABLED || 'true').toLowerCase() !== 'false',
   npsSkipNotifyTanyaUserId: String(process.env.NPS_SKIP_NOTIFY_TANYA_USER_ID || '2182'),
   // Страховка на случай, когда Bitrix не повторяет робот после возврата сделки
-  // из успеха. Следим только за новой CLOSEDATE: обычное редактирование уже
-  // закрытой сделки не является событием NPS.
+  // из успеха. MOVED_TIME меняется при переходе стадии, в отличие от даты
+  // закрытия, которая при повторном закрытии в тот же день может остаться той же.
   npsClosedWatchEnabled: String(process.env.NPS_CLOSED_WATCH_ENABLED || 'true').toLowerCase() !== 'false',
   npsClosedWatchIntervalMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_WATCH_INTERVAL_MINUTES || 1, 1, 10),
   npsClosedWatchLookbackMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_WATCH_LOOKBACK_MINUTES || 15, 5, 60),
+  npsClosedWatchStartupGraceMinutes: boundedPositiveInteger(process.env.NPS_CLOSED_WATCH_STARTUP_GRACE_MINUTES || 10, 1, 10),
 };
 
 // Прямой вызов Bitrix REST через входящий вебхук — нужен, потому что вебхук Wazzup может прийти,
@@ -10188,8 +10189,13 @@ let npsClosedWatchSeeded = false;
 const npsClosedWatchSeen = new Map();
 
 function npsClosedWatchSignature(deal) {
-  const closeDate = String(deal && deal.CLOSEDATE || '').trim();
-  return closeDate ? `${String(deal.ID)}:${closeDate}` : '';
+  const movedAt = String(deal && (deal.MOVED_TIME || deal.DATE_MODIFY || deal.CLOSEDATE) || '').trim();
+  return movedAt ? `${String(deal.ID)}:${String(deal && deal.STAGE_ID || '')}:${movedAt}` : '';
+}
+
+function npsClosedWatchChangedAfter(deal, timestamp) {
+  const movedAt = Date.parse(String(deal && (deal.MOVED_TIME || deal.DATE_MODIFY || deal.CLOSEDATE) || ''));
+  return Number.isFinite(movedAt) && movedAt >= timestamp;
 }
 
 function npsTrimClosedWatchSeen() {
@@ -10207,24 +10213,27 @@ async function npsWatchNewClosures(source = 'interval') {
     const since = new Date(Date.now() - config.npsClosedWatchLookbackMinutes * 60 * 1000)
       .toISOString().slice(0, 19);
     const deals = await bitrixRestList('crm.deal.list', {
-      filter: { CATEGORY_ID: categoryId, CLOSED: 'Y', '>=CLOSEDATE': since },
-      order: { CLOSEDATE: 'DESC' },
-      select: ['ID', 'STAGE_ID', 'STAGE_SEMANTIC_ID', 'CLOSED', 'CLOSEDATE'],
+      filter: { CATEGORY_ID: categoryId, CLOSED: 'Y', '>=MOVED_TIME': since },
+      order: { MOVED_TIME: 'DESC' },
+      select: ['ID', 'STAGE_ID', 'STAGE_SEMANTIC_ID', 'CLOSED', 'CLOSEDATE', 'MOVED_TIME', 'DATE_MODIFY'],
     }, 100);
     const successful = deals.filter((deal) => isSuccessfulNpsDeal(deal) && npsClosedWatchSignature(deal));
 
-    // После рестарта не обрабатываем исторические закрытия: они лишь задают
-    // исходную точку. Тем самым перезапуск сервиса никогда не создаст NPS задним
-    // числом из-за комментария или другого изменения карточки.
+    // При рестарте безопасно подхватываем только совсем недавние переходы: это
+    // закрывает короткое окно между остановкой старого инстанса и стартом нового.
+    // Более старые успешные сделки остаются лишь исходной точкой и не создают NPS задним числом.
+    let fresh;
     if (!npsClosedWatchSeeded) {
+      const startupGraceSince = Date.now() - config.npsClosedWatchStartupGraceMinutes * 60 * 1000;
+      fresh = successful.filter((deal) => npsClosedWatchChangedAfter(deal, startupGraceSince));
       for (const deal of successful) npsClosedWatchSeen.set(npsClosedWatchSignature(deal), Date.now());
       npsClosedWatchSeeded = true;
-      console.log(`[nps] close-watch ${source}: baseline=${successful.length}; since=${since}`);
-      return;
+      console.log(`[nps] close-watch ${source}: baseline=${successful.length}; recovering=${fresh.length}; since=${since}`);
+    } else {
+      fresh = successful.filter((deal) => !npsClosedWatchSeen.has(npsClosedWatchSignature(deal)));
+      for (const deal of successful) npsClosedWatchSeen.set(npsClosedWatchSignature(deal), Date.now());
     }
 
-    const fresh = successful.filter((deal) => !npsClosedWatchSeen.has(npsClosedWatchSignature(deal)));
-    for (const deal of successful) npsClosedWatchSeen.set(npsClosedWatchSignature(deal), Date.now());
     npsTrimClosedWatchSeen();
     if (fresh.length) console.log(`[nps] close-watch ${source}: new-closures=${fresh.map((deal) => deal.ID).join(',')}`);
     for (const deal of fresh) {
