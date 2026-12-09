@@ -10400,6 +10400,24 @@ function actsCollectRawFileRefs(task) {
   return refs;
 }
 
+function actsChatDialogFiles(dialog) {
+  const rows = dialog && (dialog.files || dialog.FILES);
+  if (!Array.isArray(rows)) return [];
+  return rows.map((f) => ({
+    id: String(f && (f.id || f.ID || f.diskId || f.DISK_ID) || ''),
+    attachedId: '',
+    name: actsCleanText(f && (f.name || f.NAME || f.title || f.TITLE)) || '',
+    url: String(f && (f.urlDownload || f.URL_DOWNLOAD || f.downloadUrl || f.DOWNLOAD_URL || f.url || f.URL) || ''),
+    date: String(f && (f.date || f.DATE || f.createTime || f.CREATE_TIME) || ''),
+    source: 'task-chat',
+  }));
+}
+
+function actsBatchRows(payload) {
+  const rows = payload && (payload.result || payload.RESULT || payload);
+  return rows && typeof rows === 'object' && !Array.isArray(rows) ? rows : {};
+}
+
 async function actsResolveTaskFiles(task, options = {}) {
   const chatOnly = options.chatOnly === true;
   const taskId = String(actsTaskField(task, ['id','ID']) || '').trim();
@@ -10505,14 +10523,10 @@ async function actsResolveTaskFiles(task, options = {}) {
   if (chatId) {
     try {
       const dialog = await bitrixRestCall('im.dialog.messages.get', { DIALOG_ID: `chat${chatId}`, LIMIT: 50 });
-      const chatFiles = dialog && (dialog.files || dialog.FILES);
-      if (Array.isArray(chatFiles)) {
-        for (const f of chatFiles) {
-          const id = String(f && (f.id || f.ID || f.diskId || f.DISK_ID) || '');
-          const name = actsCleanText(f && (f.name || f.NAME || f.title || f.TITLE));
-          const url = f && (f.urlDownload || f.URL_DOWNLOAD || f.downloadUrl || f.DOWNLOAD_URL || f.url || f.URL);
-          const date = f && (f.date || f.DATE || f.createTime || f.CREATE_TIME || '');
-          addFile({ id, attachedId: '', name: name || (id ? `файл ${id}` : 'файл из чата'), url: url || '', date: date || '', source: 'task-chat' });
+      const chatFiles = actsChatDialogFiles(dialog);
+      if (chatFiles.length) {
+        for (const file of chatFiles) {
+          addFile({ ...file, name: file.name || (file.id ? `файл ${file.id}` : 'файл из чата') });
         }
         console.log(`[acts-files] task=${taskId || '?'}: chatId=${chatId}; chat files=${chatFiles.length}`);
       } else {
@@ -10544,8 +10558,64 @@ function actsTaskFilesBridgeAllowed(req) {
   return tokenMatches(process.env.ACTS_TASK_FILES_BRIDGE_TOKEN, req.get('x-mavis-acts-bridge'));
 }
 
+async function actsResolveTaskChatFilesBatch(rawTasks) {
+  const requested = [];
+  const seen = new Set();
+  for (const row of Array.isArray(rawTasks) ? rawTasks : []) {
+    const taskId = String(row && (row.task_id || row.taskId || row.id) || '').trim();
+    if (!/^\d+$/.test(taskId) || seen.has(taskId)) continue;
+    seen.add(taskId);
+    requested.push(taskId);
+    if (requested.length >= 50) break;
+  }
+  if (!requested.length) return {};
+
+  // One batch verifies that every requested task belongs to «Акты Счета» and
+  // obtains its current chat ID.  A second batch reads those chats.  This keeps
+  // the same permission boundary as the single-task endpoint without waiting
+  // for two REST calls per task in the dashboard preview.
+  const taskCmd = {};
+  requested.forEach((taskId, index) => {
+    taskCmd[`t${index}`] = `tasks.task.get?taskId=${encodeURIComponent(taskId)}&select[]=ID&select[]=GROUP_ID&select[]=CHAT_ID`;
+  });
+  const taskBatch = actsBatchRows(await bitrixRestCall('batch', { halt: 0, cmd: taskCmd }));
+  const verified = [];
+  requested.forEach((taskId, index) => {
+    const raw = taskBatch[`t${index}`];
+    const task = raw && (raw.task || raw.TASK || raw);
+    const groupId = String(actsTaskField(task || {}, ['groupId', 'GROUP_ID', 'group_id']) || '');
+    const chatId = String(actsTaskField(task || {}, ['chatId', 'CHAT_ID', 'chat_id']) || '').trim();
+    if (task && groupId === String(config.actsProjectId) && /^\d+$/.test(chatId)) {
+      verified.push({ taskId, chatId });
+    }
+  });
+
+  const byTask = Object.fromEntries(requested.map((taskId) => [taskId, []]));
+  if (!verified.length) return byTask;
+  const chatCmd = {};
+  verified.forEach(({ chatId }, index) => {
+    chatCmd[`c${index}`] = `im.dialog.messages.get?DIALOG_ID=chat${encodeURIComponent(chatId)}&LIMIT=50`;
+  });
+  const chatBatch = actsBatchRows(await bitrixRestCall('batch', { halt: 0, cmd: chatCmd }));
+  verified.forEach(({ taskId }, index) => {
+    byTask[taskId] = actsChatDialogFiles(chatBatch[`c${index}`])
+      .filter((file) => /^\d+$/.test(file.id))
+      .map((file) => ({ id: file.id, name: file.name, source: file.source }));
+  });
+  return byTask;
+}
+
 app.post('/api/internal/acts-task-files', async (req, res) => {
   if (!actsTaskFilesBridgeAllowed(req)) return res.status(403).json({ ok: false, error: 'Forbidden.' });
+  if (Array.isArray(req.body && req.body.tasks)) {
+    try {
+      const filesByTask = await actsResolveTaskChatFilesBatch(req.body.tasks);
+      return res.json({ ok: true, files_by_task: filesByTask });
+    } catch (error) {
+      console.warn(`[acts-task-files-bridge] batch: ${error.message || error}`);
+      return res.status(502).json({ ok: false, error: 'Unable to resolve task files.' });
+    }
+  }
   const taskId = String(req.body && (req.body.task_id || req.body.taskId) || '').trim();
   if (!/^\d+$/.test(taskId)) return res.status(400).json({ ok: false, error: 'task_id is required.' });
   try {
