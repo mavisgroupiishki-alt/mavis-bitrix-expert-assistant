@@ -9786,8 +9786,31 @@ app.get('/api/acts/robot-closed', async (req, res) => {
 const npsRunningBlocks = new Map();
 const NPS_BLOCK_MARKER = '[MAVIS_NPS_BLOCK]';
 
+function npsRobotPayload(req) {
+  const raw = req && ((req.body && req.body.payload) || (req.query && req.query.payload));
+  if (!raw || typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
 function npsRobotAuthorized(req) {
-  return Boolean(config.npsRobotToken) && requestMatchesToken(req, config.npsRobotToken);
+  return Boolean(config.npsRobotToken) && (
+    requestMatchesToken(req, config.npsRobotToken)
+    || tokenMatches(config.npsRobotToken, npsRobotPayload(req).token)
+  );
+}
+
+function npsRobotDealId(req) {
+  const payload = npsRobotPayload(req);
+  if (!Object.keys(payload).length) return fgReqDealId(req);
+  return fgReqDealId({
+    query: req.query || {},
+    body: { ...(req.body || {}), ...payload },
+  });
 }
 
 function npsCloseDate(deal) {
@@ -10010,7 +10033,7 @@ async function npsCreateTaskAfterClose(dealId, source = 'robot-closed') {
 async function handleNpsRobotClosed(req, res) {
   if (!npsRobotAuthorized(req)) return res.status(403).json({ ok: false, error: 'NPS_ROBOT_TOKEN is required.' });
   try {
-    const dealId = fgReqDealId(req);
+    const dealId = npsRobotDealId(req);
     if (!dealId) return res.status(400).json({ ok: false, error: 'deal_id не передан' });
     const result = await npsCreateTaskAfterClose(dealId);
     res.status(result.ok ? 200 : 422).json(result);
